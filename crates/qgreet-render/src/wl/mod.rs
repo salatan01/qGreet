@@ -46,6 +46,7 @@ use qgreet_proto::{Monitors, RendererMsg, SupervisorMsg, exit, poster::Poster};
 
 use crate::cli;
 use crate::faults::{self, Fault};
+use crate::frame_stats::{FrameStats, Reasons};
 use crate::gl::{Frame, Gl, GlError, Scene, SurfaceGl, TextureRef};
 use crate::ipc::Ipc;
 use crate::video::{self, Video, VideoMsg};
@@ -244,6 +245,10 @@ pub(crate) struct State {
     unlock_threshold: f64,
     /// Touch handles, kept alive so the drag events keep arriving.
     touches: Vec<wl_touch::WlTouch>,
+    /// Set by an input handler; the next drawn frame is attributed to input.
+    pending_input: bool,
+    /// Opt-in pacing instrumentation (`QGREET_FRAME_STATS=1`).
+    stats: FrameStats,
     /// Standalone `--video` playlist (no `--ipc-fd`).
     standalone: Option<Standalone>,
 }
@@ -433,6 +438,8 @@ impl Client {
             next_idle_redraw: start,
             unlock_threshold: 0.2,
             touches: Vec::new(),
+            pending_input: false,
+            stats: FrameStats::new(start),
             standalone: None,
         };
 
@@ -879,6 +886,10 @@ impl State {
         self.animation.update(elapsed);
 
         let mut redraw = self.animation.is_animating();
+        let mut reasons = Reasons::default();
+        if self.animation.is_animating() {
+            reasons |= Reasons::ANIMATION;
+        }
         let mut messages = Vec::new();
         if let Some(video) = self.video.as_mut()
             && let Some(gl) = self.gl.as_mut()
@@ -886,6 +897,7 @@ impl State {
             let service = video.service(gl, now);
             if service.drew_frame {
                 self.last_video_frame = now;
+                reasons |= Reasons::VIDEO;
             }
             redraw |= service.drew_frame;
             messages = service.messages;
@@ -913,13 +925,23 @@ impl State {
         // drive the same redraws, so this only fills the gaps.
         let since_frame = now.saturating_duration_since(self.last_video_frame);
         let card_visible = !self.animation.is_hidden(elapsed);
+        if card_visible {
+            // The chevron bobs forever, so the visible card is always an
+            // animation even when no entrance/drag/spring/unlock is running.
+            reasons |= Reasons::ANIMATION;
+        }
         if card_needs_idle_frames(card_visible, since_frame) && now >= self.next_idle_redraw {
             self.next_idle_redraw = now + IDLE_REDRAW;
             redraw = true;
+            reasons |= Reasons::IDLE;
         }
         if redraw {
-            self.redraw_panes(now);
+            if std::mem::take(&mut self.pending_input) {
+                reasons |= Reasons::INPUT;
+            }
+            self.redraw_panes(now, reasons);
         }
+        self.stats.tick(now);
 
         // Retire finished animations after they were drawn once at their end.
         if self
@@ -961,16 +983,32 @@ impl State {
         frame
     }
 
-    fn redraw_panes(&mut self, now: Instant) {
+    fn redraw_panes(&mut self, now: Instant, reasons: Reasons) {
         let frame = self.current_frame(now);
         let panes: Vec<(wl_surface::WlSurface, (u32, u32))> = self
             .panes
             .iter()
             .map(|pane| (pane.wl_surface().clone(), pane.size))
             .collect();
-        for (surface, (width, height)) in panes {
-            self.draw_pane(&surface, width, height, &frame);
+        for (index, (surface, (width, height))) in panes.into_iter().enumerate() {
+            self.draw_pane(&surface, width, height, &frame, reasons, index == 0);
         }
+    }
+
+    /// The display's refresh rate from the current output mode (mHz), or 60 Hz
+    /// when the compositor does not report one (virtual outputs).
+    fn refresh_hz(&self) -> f64 {
+        let mhz = self.outputs.outputs().find_map(|output| {
+            let info = self.outputs.info(&output)?;
+            let mode = info
+                .modes
+                .iter()
+                .find(|mode| mode.current)
+                .or_else(|| info.modes.first())?;
+            Some(mode.refresh_rate)
+        });
+        mhz.filter(|rate| *rate > 0)
+            .map_or(60.0, |rate| f64::from(rate) / 1000.0)
     }
 
     /// `--video PATH... --loops N` without a supervisor.
@@ -1147,10 +1185,14 @@ impl State {
         width: u32,
         height: u32,
         frame: &Frame,
+        reasons: Reasons,
+        record_stats: bool,
     ) {
         let serial = self.video.as_ref().map_or(0, Video::serial);
         let mut creation_failed = false;
         let mut draw_failed = false;
+        let mut presented: Option<Instant> = None;
+        let mut reasons = reasons;
 
         // The compositor's configure size is in surface (logical) coordinates,
         // so the card is laid out directly in those units.
@@ -1183,6 +1225,9 @@ impl State {
             );
         }
         let scene = if hidden { None } else { Some(&scene) };
+        if self.card.take_clock_rasterised() {
+            reasons |= Reasons::CLOCK;
+        }
 
         if let Some(pane) = self
             .panes
@@ -1213,6 +1258,7 @@ impl State {
                         let now = Instant::now();
                         let frame_ms = now.saturating_duration_since(pane.last_present).as_millis();
                         pane.last_present = now;
+                        presented = Some(now);
                         tracing::debug!(frame_ms, serial, "frame");
                     }
                     Err(error) => {
@@ -1221,6 +1267,11 @@ impl State {
                     }
                 }
             }
+        }
+
+        if record_stats && let Some(now) = presented {
+            self.stats.set_refresh_hz(self.refresh_hz());
+            self.stats.present(now, reasons);
         }
 
         if creation_failed {
@@ -1484,7 +1535,7 @@ impl LayerShellHandler for State {
         let surface = layer.wl_surface().clone();
         let (width, height) = configure.new_size;
         let frame = self.current_frame(Instant::now());
-        self.draw_pane(&surface, width, height, &frame);
+        self.draw_pane(&surface, width, height, &frame, Reasons::INITIAL, true);
     }
 }
 
@@ -1506,7 +1557,14 @@ impl WindowHandler for State {
         let width = configure.new_size.0.map(std::num::NonZeroU32::get);
         let height = configure.new_size.1.map(std::num::NonZeroU32::get);
         let frame = self.current_frame(Instant::now());
-        self.draw_pane(&surface, width.unwrap_or(0), height.unwrap_or(0), &frame);
+        self.draw_pane(
+            &surface,
+            width.unwrap_or(0),
+            height.unwrap_or(0),
+            &frame,
+            Reasons::INITIAL,
+            true,
+        );
     }
 }
 
@@ -1641,6 +1699,7 @@ impl KeyboardHandler for State {
         _serial: u32,
         event: KeyEvent,
     ) {
+        self.pending_input = true;
         let unlock_keys = [Keysym::Return, Keysym::KP_Enter, Keysym::space, Keysym::Up];
         if unlock_keys.contains(&event.keysym) {
             tracing::info!(keysym = ?event.keysym, "unlock key pressed");
@@ -1694,6 +1753,7 @@ impl PointerHandler for State {
     ) {
         for event in events {
             tracing::trace!(?event.kind, x = event.position.0, y = event.position.1, "pointer event");
+            self.pending_input = true;
             match event.kind {
                 PointerEventKind::Enter { serial } => {
                     // The cursor is never visible over the greeter.
@@ -1752,6 +1812,7 @@ impl TouchHandler for State {
         _id: i32,
         position: (f64, f64),
     ) {
+        self.pending_input = true;
         let at = f64::from(time) / 1000.0;
         let threshold = self.threshold_for(&surface);
         self.animation.drag_from(position.1, at, threshold);
@@ -1766,6 +1827,7 @@ impl TouchHandler for State {
         time: u32,
         _id: i32,
     ) {
+        self.pending_input = true;
         if self.animation.is_dragging() {
             let at = f64::from(time) / 1000.0;
             let now = self.animation_now();
@@ -1783,6 +1845,7 @@ impl TouchHandler for State {
         _id: i32,
         position: (f64, f64),
     ) {
+        self.pending_input = true;
         if self.animation.is_dragging() {
             let at = f64::from(time) / 1000.0;
             self.animation.drag_to(position.1, at);

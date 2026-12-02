@@ -9,6 +9,7 @@
 mod audio;
 mod cli;
 mod faults;
+mod frame_stats;
 mod gl;
 mod ipc;
 mod locale;

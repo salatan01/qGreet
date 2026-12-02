@@ -1,0 +1,295 @@
+//! Opt-in frame pacing instrumentation (`QGREET_FRAME_STATS=1`).
+//!
+//! The renderer is a layer-shell overlay on a real GPU, so software-GL
+//! numbers from the headless rig say nothing about smoothness. With the
+//! variable set, every presented frame is recorded and one summary line is
+//! logged per second: what drove the redraw, the interval distribution and how
+//! often it missed 1.5x the display's refresh interval.
+//!
+//! Off by default: the normal greeter does no timing bookkeeping beyond the
+//! existing debug log. `QGREET_FRAME_STATS` is inherited by the renderer from
+//! `qgreetd`, so `QGREET_FRAME_STATS=1 just dev` is enough.
+
+use std::time::{Duration, Instant};
+
+/// Why a frame was drawn. A frame can have several reasons at once (a video
+/// frame during the entrance, an input event just before a clock change).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Reasons(u8);
+
+impl Reasons {
+    pub(crate) const VIDEO: Self = Self(1 << 0);
+    pub(crate) const ANIMATION: Self = Self(1 << 1);
+    pub(crate) const CLOCK: Self = Self(1 << 2);
+    pub(crate) const INPUT: Self = Self(1 << 3);
+    pub(crate) const IDLE: Self = Self(1 << 4);
+    pub(crate) const INITIAL: Self = Self(1 << 5);
+
+    const COUNT: usize = 6;
+
+    #[cfg(test)]
+    pub(crate) const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+impl std::ops::BitOr for Reasons {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl std::ops::BitOrAssign for Reasons {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+/// A one-second summary. Pure so the maths is unit-tested without a clock.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Summary {
+    samples: u32,
+    avg_ms: f64,
+    p95_ms: f64,
+    max_ms: f64,
+    over_1_5x: u32,
+}
+
+/// Percentile with the nearest-rank method: the smallest interval at or above
+/// 95 % of the samples. `None` for an empty window.
+fn summarise(intervals: &[f64], refresh_ms: f64) -> Option<Summary> {
+    if intervals.is_empty() {
+        return None;
+    }
+    let mut sorted = intervals.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let count = sorted.len();
+    let index = (count * 95).div_ceil(100).saturating_sub(1).min(count - 1);
+    let sum: f64 = sorted.iter().sum();
+    let over = intervals
+        .iter()
+        .filter(|interval| **interval > refresh_ms * 1.5)
+        .count();
+    Some(Summary {
+        samples: u32::try_from(count).unwrap_or(u32::MAX),
+        avg_ms: sum / count as f64,
+        p95_ms: sorted.get(index).copied().unwrap_or(0.0),
+        max_ms: sorted.last().copied().unwrap_or(0.0),
+        over_1_5x: u32::try_from(over).unwrap_or(u32::MAX),
+    })
+}
+
+/// The per-second accumulator. Lives in `State` and is inert unless enabled.
+pub(crate) struct FrameStats {
+    enabled: bool,
+    announced: bool,
+    window_start: Instant,
+    /// `None` after a window reset so the cross-window gap is not counted.
+    last_present: Option<Instant>,
+    intervals: Vec<f64>,
+    over_1_5x: u32,
+    frames: u32,
+    reason_counts: [u32; Reasons::COUNT],
+    refresh_hz: f64,
+}
+
+impl std::fmt::Debug for FrameStats {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FrameStats")
+            .field("enabled", &self.enabled)
+            .field("frames", &self.frames)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FrameStats {
+    const WINDOW: Duration = Duration::from_secs(1);
+
+    pub(crate) fn new(now: Instant) -> Self {
+        let enabled = std::env::var("QGREET_FRAME_STATS")
+            .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
+        Self {
+            enabled,
+            announced: false,
+            window_start: now,
+            last_present: None,
+            intervals: Vec::new(),
+            over_1_5x: 0,
+            frames: 0,
+            reason_counts: [0; Reasons::COUNT],
+            refresh_hz: 60.0,
+        }
+    }
+
+    pub(crate) fn set_refresh_hz(&mut self, hz: f64) {
+        if hz.is_finite() && hz >= 1.0 {
+            self.refresh_hz = hz;
+        }
+    }
+
+    /// Record one presented frame. The interval is measured between presents,
+    /// i.e. the pacing the compositor actually saw, not a sleep interval.
+    pub(crate) fn present(&mut self, now: Instant, reasons: Reasons) {
+        if !self.enabled {
+            return;
+        }
+        if !self.announced {
+            self.announced = true;
+            // The first frame starts the first window; otherwise the ~1 s of
+            // startup before it would be logged as an empty window.
+            self.window_start = now;
+            tracing::info!(
+                refresh_hz = format_args!("{:.2}", self.refresh_hz),
+                "frame stats enabled (QGREET_FRAME_STATS=1)"
+            );
+        }
+        if now.saturating_duration_since(self.window_start) >= Self::WINDOW {
+            self.emit(now);
+            self.reset(now);
+        }
+        if let Some(last) = self.last_present {
+            let interval = now.saturating_duration_since(last).as_secs_f64() * 1000.0;
+            self.intervals.push(interval);
+            if interval > 1500.0 / self.refresh_hz {
+                self.over_1_5x = self.over_1_5x.saturating_add(1);
+            }
+        }
+        self.last_present = Some(now);
+        self.frames = self.frames.saturating_add(1);
+        for index in 0..Reasons::COUNT {
+            let Some(bit) = 1u8.checked_shl(index as u32) else {
+                continue;
+            };
+            if reasons.0 & bit != 0
+                && let Some(count) = self.reason_counts.get_mut(index)
+            {
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
+    /// Log a window even when presents stopped (the loop is still alive), so a
+    /// frozen UI is visible as `frames=0` instead of silence.
+    pub(crate) fn tick(&mut self, now: Instant) {
+        if !self.enabled || !self.announced {
+            return;
+        }
+        if now.saturating_duration_since(self.window_start) >= Self::WINDOW {
+            self.emit(now);
+            self.reset(now);
+        }
+    }
+
+    fn reset(&mut self, now: Instant) {
+        self.window_start = now;
+        self.intervals.clear();
+        self.over_1_5x = 0;
+        self.frames = 0;
+        self.reason_counts = [0; Reasons::COUNT];
+        // Do not count the cross-window gap as an interval.
+        self.last_present = None;
+    }
+
+    fn emit(&self, now: Instant) {
+        let window_ms = now
+            .saturating_duration_since(self.window_start)
+            .as_secs_f64()
+            * 1000.0;
+        let [video, animation, clock, input, idle, initial] = self.reason_counts;
+        let Some(summary) = summarise(&self.intervals, 1000.0 / self.refresh_hz) else {
+            tracing::info!(
+                frames = self.frames,
+                window_ms,
+                over_1_5x = 0,
+                refresh_hz = format_args!("{:.2}", self.refresh_hz),
+                video,
+                animation,
+                clock,
+                input,
+                idle,
+                initial,
+                "frame stats: no interval sample this window"
+            );
+            return;
+        };
+        tracing::info!(
+            frames = self.frames,
+            window_ms,
+            samples = summary.samples,
+            avg_ms = format_args!("{:.2}", summary.avg_ms),
+            p95_ms = format_args!("{:.2}", summary.p95_ms),
+            max_ms = format_args!("{:.2}", summary.max_ms),
+            over_1_5x = summary.over_1_5x,
+            refresh_hz = format_args!("{:.2}", self.refresh_hz),
+            video,
+            animation,
+            clock,
+            input,
+            idle,
+            initial,
+            "frame stats"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats(now: Instant) -> FrameStats {
+        let mut stats = FrameStats::new(now);
+        stats.enabled = true;
+        stats.set_refresh_hz(60.0);
+        stats
+    }
+
+    #[test]
+    fn interval_summary_uses_nearest_rank_p95() {
+        let summary = summarise(&[10.0, 20.0, 30.0, 40.0], 100.0 / 6.0);
+        let Some(summary) = summary else {
+            panic!("four samples must summarise");
+        };
+        assert_eq!(summary.samples, 4);
+        assert!((summary.avg_ms - 25.0).abs() < f64::EPSILON);
+        assert!((summary.p95_ms - 40.0).abs() < f64::EPSILON);
+        assert!((summary.max_ms - 40.0).abs() < f64::EPSILON);
+        // 1.5 x 16.67 ms = 25 ms: the 30 and 40 ms intervals miss.
+        assert_eq!(summary.over_1_5x, 2);
+    }
+
+    #[test]
+    fn an_empty_window_has_no_summary() {
+        assert!(summarise(&[], 1000.0 / 60.0).is_none());
+    }
+
+    #[test]
+    fn reasons_are_counted_per_bit() {
+        let now = Instant::now();
+        let mut stats = stats(now);
+        let step = Duration::from_millis(16);
+        stats.present(now, Reasons::VIDEO | Reasons::ANIMATION);
+        stats.present(
+            now + step,
+            Reasons::VIDEO | Reasons::ANIMATION | Reasons::CLOCK,
+        );
+        stats.present(now + step * 2, Reasons::INPUT);
+        assert_eq!(stats.frames, 3);
+        assert_eq!(stats.reason_counts, [2, 2, 1, 1, 0, 0]);
+        assert!((Reasons::VIDEO | Reasons::CLOCK).contains(Reasons::CLOCK));
+        assert!(!Reasons::VIDEO.contains(Reasons::CLOCK));
+    }
+
+    #[test]
+    fn the_first_present_has_no_interval() {
+        let now = Instant::now();
+        let mut stats = stats(now);
+        stats.present(now, Reasons::INITIAL);
+        assert!(stats.intervals.is_empty());
+        stats.present(now + Duration::from_millis(16), Reasons::VIDEO);
+        assert_eq!(stats.intervals.len(), 1);
+        assert!((stats.intervals[0] - 16.0).abs() < 0.001);
+    }
+}

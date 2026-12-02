@@ -86,6 +86,9 @@ pub(crate) struct Card {
     pub(crate) blur: bool,
     /// How many runs the shaper produced; the clock test watches this.
     rasterisations: usize,
+    /// Set when the clock run was re-shaped, read once by the frame stats so a
+    /// redraw can be attributed to the minute change.
+    clock_rasterised: bool,
 }
 
 impl std::fmt::Debug for Card {
@@ -115,6 +118,7 @@ impl Card {
             date_format: theme::DEFAULT_DATE_FORMAT.to_owned(),
             blur: true,
             rasterisations: 0,
+            clock_rasterised: false,
         }
     }
 
@@ -131,6 +135,11 @@ impl Card {
     #[cfg(test)]
     pub(crate) fn rasterisations(&self) -> usize {
         self.rasterisations
+    }
+
+    /// True once after the clock run was re-shaped (a new minute), then cleared.
+    pub(crate) fn take_clock_rasterised(&mut self) -> bool {
+        std::mem::take(&mut self.clock_rasterised)
     }
 
     /// Build the whole card for one output, in device pixels.
@@ -420,6 +429,9 @@ impl Card {
                 texture: None,
             },
         );
+        if role == Role::Clock {
+            self.clock_rasterised = true;
+        }
         Some(key)
     }
 }
@@ -461,6 +473,18 @@ mod tests {
                 .is_some()
         );
         assert_eq!(card.rasterisations(), start + 2);
+    }
+
+    #[test]
+    fn the_clock_flag_reports_a_minute_change_once() {
+        let mut card = Card::new();
+        assert!(!card.take_clock_rasterised());
+        card.ensure(Role::Clock, "09:05", 48.0, Weight::LIGHT);
+        assert!(card.take_clock_rasterised());
+        assert!(!card.take_clock_rasterised());
+        // The other roles never set it.
+        card.ensure(Role::Date, "Monday", 12.0, Weight::NORMAL);
+        assert!(!card.take_clock_rasterised());
     }
 
     #[test]
