@@ -39,6 +39,11 @@ shot-ci name="t4": fixtures
 # run the whole thing (supervisor + renderer) windowed on the CURRENT desktop, volume untouched
 dev: fixtures
     cargo run -q -p qgreetd -- --windowed
+# dev on the real qSets library: video directory ~/qSets/qGreet, audio off, volume untouched,
+# frame pacing logged. History/cache stay under .dev/ (XDG_STATE_HOME from .envrc, XDG_CACHE_HOME here).
+dev-real:
+    @mkdir -p "$PWD/.dev/cache"
+    QGREET_CONFIG="$PWD/dev/config.real.json" QGREET_FRAME_STATS=1 XDG_CACHE_HOME="$PWD/.dev/cache" just dev
 
 # nix
 nix-check:

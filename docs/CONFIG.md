@@ -76,6 +76,7 @@ Not configurable on purpose: hiding the cursor (always hidden), unlock keys
 | `QGREET_DRY_VOLUME` | qgreetd | `1` = log the volume action, do not run `wpctl` |
 | `QGREET_WPCTL` | core | path to `wpctl` (tests use a fake) |
 | `QGREET_WINDOWED` | both | `1` = normal window instead of layer-shell (same as `--windowed`) |
+| `QGREET_FRAME_STATS` | renderer | `1` = log one `frame stats` line per second (pacing evidence); inherited from `qgreetd`, so `QGREET_FRAME_STATS=1 just dev` works |
 | `QGREET_FAULT` | renderer | fault injection, only with `--features fault-injection` |
 | `RUST_LOG` | both | log filter |
 | `XDG_STATE_HOME` | core | history location |

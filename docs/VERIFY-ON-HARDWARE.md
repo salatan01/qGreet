@@ -138,8 +138,53 @@ just dev
 3. **Real output size / scale**. On the real login (niri), the card is sized from the
    configured output, so check it on the laptop panel and on an external monitor if one is
    attached. Two outputs at different sizes are the case the headless rig cannot reproduce.
-   On a panel whose niri scale is above 1, also judge sharpness: the renderer draws in
-   logical surface coordinates (no `set_buffer_scale`), so the compositor upscales the
-   buffer by the scale factor (see `docs/DECISIONS.md`); text and video are 1x pixels. If
-   that looks soft next to native apps, say so - rendering at physical pixels is a contained
-   follow-up, not part of this milestone.
+   On a panel whose niri scale is above 1 the renderer draws at native pixels
+   (`wp_fractional_scale_v1` + `wp_viewport`, see the UI-pass check below), so text and
+   video should be as sharp as native apps; judge that against the niri bar.
+
+## UI pass - fluid pacing and 1.25 sharpness (before M6)
+
+Owner asked for two things on the real panel (eDP-1, niri `scale 1.25`, 1920x1080 @60):
+fluid frame pacing and HiDPI sharpness. The agent proved both on the nested rig and the
+real session windowed; these two checks are the owner's eye on the real login.
+
+Both use a windowed dev run so nothing overlays the login, pointed at the real library:
+
+```
+just dev-real 2>&1 | tee /tmp/dev-real.log     # ~/qSets/qGreet, audio off, volume
+                                               # untouched, QGREET_FRAME_STATS=1,
+                                               # history/cache under .dev/
+```
+
+1. **Frame pacing** (`[S]` measured; needs the real GPU for the final word). With the
+   window in front, watch one full entrance and drag the card up and release ~10 s (keep
+   the motion going, below the unlock threshold so it springs back). Then read the
+   per-second `frame stats` lines:
+
+   ```
+   grep 'frame stats' /tmp/dev-real.log
+   ```
+
+   Steady state expected: `frames` == `callbacks` (within 1), `avg_ms` ~= the refresh
+   interval (16.7 ms at 60 Hz), `p95_ms` <= 1.2x the interval (~20 ms), `max_ms` < 2x
+   (~33 ms), and `over_1_5x` 0 or a rare 1. The first one or two lines after startup are
+   slow (window mapping + text raster) and do not count. Record the worst `p95_ms` and
+   `max_ms` and whether any one-second window failed the bounds.
+
+2. **1.25 sharpness**. On the same run, put the window next to a native toolkit app (the
+   niri bar, a terminal): the clock digits, the `:` and the date must have equally hard
+   edges, with no soft halo or doubled stroke. The renderer logs
+   `pane created integer_scale=.. fractional=true viewporter=true` and
+   `compositor preferred fractional scale factor=1.25`; the per-frame debug line ends with
+   `scale=1.25`. Then confirm the same at the real login:
+
+   ```
+   systemctl --user restart qgreet
+   journalctl --user -u qgreet -b --since '1 min ago' -o cat | \
+     grep -E 'pane created|preferred fractional scale|OpenGL context'
+   ```
+
+   Expect the same `fractional=true viewporter=true` and `factor=1.25`. If the clock looks
+   soft, grab a screenshot (`niri msg action screenshot-screen`) and say which part; a
+   fallback (no fractional protocol) would log `preferred fractional scale` as absent and
+   the pane as `fractional=false`.
