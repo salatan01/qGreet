@@ -63,6 +63,13 @@ const MAX_WINDOW: (u32, u32) = (1280, 720);
 const UNLOCK_FLUSH: Duration = Duration::from_millis(100);
 /// Main-loop tick: audio ramps, the dip, the poster dissolve and the watchdog.
 const TICK: Duration = Duration::from_millis(16);
+/// A live video redraws on its own frames; when they stop the card animates at
+/// ~30 fps so its bobbing chevron keeps moving and the clock changes within a
+/// frame of the new minute.
+const IDLE_REDRAW: Duration = Duration::from_millis(33);
+/// How long without a video frame before the card takes over the redraw clock.
+/// A 24-30 fps video never reaches this; an absent, failed or finished one does.
+const VIDEO_FRAME_GAP: Duration = Duration::from_millis(100);
 
 /// Why the renderer leaves its event loop. Only `NoLayerShell`, `NoEgl` and
 /// `ProtocolMismatch` are `EXIT_NO_RETRY`; everything else is a clean exit
@@ -227,6 +234,11 @@ pub(crate) struct State {
     card: crate::ui::card::Card,
     /// Entrance, drag, spring-back and unlock timing (`ui/animation.rs`).
     animation: crate::ui::animation::Animate,
+    /// When a video frame last arrived. While they flow, the frame stream drives
+    /// redraws; when they stop the card falls back to its own redraw clock.
+    last_video_frame: Instant,
+    /// Earliest time for the next card-only redraw.
+    next_idle_redraw: Instant,
     /// `unlockThreshold`: drag distance that unlocks, as a fraction of the
     /// output height (`docs/CONFIG.md`).
     unlock_threshold: f64,
@@ -417,6 +429,8 @@ impl Client {
             started_once: false,
             card: crate::ui::card::Card::new(),
             animation: crate::ui::animation::Animate::new(),
+            last_video_frame: start,
+            next_idle_redraw: start,
             unlock_threshold: 0.2,
             touches: Vec::new(),
             standalone: None,
@@ -864,6 +878,9 @@ impl State {
             && let Some(gl) = self.gl.as_mut()
         {
             let service = video.service(gl, now);
+            if service.drew_frame {
+                self.last_video_frame = now;
+            }
             redraw |= service.drew_frame;
             messages = service.messages;
         }
@@ -882,6 +899,16 @@ impl State {
             }
         }
         if self.poster_started.is_some() || self.dip.is_some() {
+            redraw = true;
+        }
+        // No video frames (none configured, mpv failed, or the playlist ended)
+        // would otherwise freeze the clock and the bobbing chevron. The card
+        // redraws itself at ~30 fps; with a live video its frames already
+        // drive the same redraws, so this only fills the gaps.
+        let since_frame = now.saturating_duration_since(self.last_video_frame);
+        let card_visible = !self.animation.is_hidden(elapsed);
+        if card_needs_idle_frames(card_visible, since_frame) && now >= self.next_idle_redraw {
+            self.next_idle_redraw = now + IDLE_REDRAW;
             redraw = true;
         }
         if redraw {
@@ -1293,6 +1320,13 @@ fn first_exit(slot: &mut Option<Exit>, exit: Exit) -> bool {
     }
     *slot = Some(exit);
     true
+}
+
+/// Whether the card needs its own redraw clock: it is on screen and no video
+/// frame has arrived recently. A live video otherwise supplies the frames that
+/// keep the chevron bobbing and let the clock notice a new minute.
+fn card_needs_idle_frames(card_visible: bool, since_video_frame: Duration) -> bool {
+    card_visible && since_video_frame >= VIDEO_FRAME_GAP
 }
 
 /// Indices of the advertised outputs the `monitors` config asks for, in
@@ -1791,7 +1825,10 @@ delegate_dispatch2!(State);
 
 #[cfg(test)]
 mod tests {
-    use super::{Exit, batch_exit, capability_counts, first_exit, ipc_reader, selected_indices};
+    use super::{
+        Exit, VIDEO_FRAME_GAP, batch_exit, capability_counts, card_needs_idle_frames, first_exit,
+        ipc_reader, selected_indices,
+    };
     use crate::ipc::Ipc;
     use qgreet_proto::{Monitors, PROTOCOL_VERSION, SupervisorMsg, exit};
     use smithay_client_toolkit::seat::Capability;
@@ -1957,5 +1994,26 @@ mod tests {
         assert!(!capability_counts(Capability::Pointer, false));
         // Touch needs no handler in M3, so it always counts.
         assert!(capability_counts(Capability::Touch, false));
+    }
+
+    #[test]
+    fn the_card_redraws_itself_only_when_video_frames_stop() {
+        // A hidden card never needs frames; a live video supplies them.
+        assert!(!card_needs_idle_frames(
+            false,
+            std::time::Duration::from_secs(5)
+        ));
+        assert!(!card_needs_idle_frames(
+            true,
+            std::time::Duration::from_millis(40)
+        ));
+        // A stalled or absent video (100 ms without a frame) hands the redraw
+        // clock to the card, so the chevron keeps bobbing and the clock can
+        // notice a new minute.
+        assert!(card_needs_idle_frames(true, VIDEO_FRAME_GAP));
+        assert!(card_needs_idle_frames(
+            true,
+            std::time::Duration::from_secs(5)
+        ));
     }
 }
