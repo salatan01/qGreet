@@ -455,7 +455,13 @@ impl Video {
                     tracing::trace!(event = ?other, "mpv event");
                 }
                 Err(error) => {
+                    // libmpv2 turns an `MPV_EVENT_END_FILE` carrying an error
+                    // (e.g. `-17`, unknown format) into `Err` instead of an
+                    // `EndFile` event. While playing, that is a media failure,
+                    // not a transient hiccup; skipping it would stall the
+                    // supervisor on a broken file forever.
                     tracing::warn!(%error, "mpv event error");
+                    self.report_failed(format!("mpv event error: {error}"), messages);
                 }
             }
         }
@@ -476,18 +482,26 @@ impl Video {
             // replacement path, not an error.
             mpv_end_file_reason::Stop | mpv_end_file_reason::Quit => {}
             other => {
-                if self.playing {
-                    let reason = if other == mpv_end_file_reason::Error {
-                        "mpv could not decode the file".to_owned()
-                    } else {
-                        format!("mpv end-file reason {other}")
-                    };
-                    tracing::warn!(serial = self.serial, %reason, "video failed");
-                    messages.push(VideoMsg::Failed(self.serial, reason));
-                    self.fail_playback();
-                }
+                let reason = if other == mpv_end_file_reason::Error {
+                    "mpv could not decode the file".to_owned()
+                } else {
+                    format!("mpv end-file reason {other}")
+                };
+                self.report_failed(reason, messages);
             }
         }
+    }
+
+    /// A media failure is reported once, only while a video is playing; a stray
+    /// error outside playback is ignored. The supervisor then marks the file bad
+    /// and advances, so one broken item cannot stall the playlist.
+    fn report_failed(&mut self, reason: String, messages: &mut Vec<VideoMsg>) {
+        if !event_error_fails_video(self.playing) {
+            return;
+        }
+        tracing::warn!(serial = self.serial, %reason, "video failed");
+        messages.push(VideoMsg::Failed(self.serial, reason));
+        self.fail_playback();
     }
 
     pub(crate) fn fail_playback(&mut self) {
@@ -604,6 +618,7 @@ impl Video {
                 tracing::debug!(%error, "mpv rejected the volume");
             }
             self.last_volume = volume;
+            tracing::trace!(volume, "audio volume");
         }
         if mute != self.last_mute {
             if let Err(error) = self.mpv.set_property("mute", mute) {
@@ -818,6 +833,12 @@ fn stall_expired(last_progress: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last_progress) >= STALL
 }
 
+/// An `mpv_wait_event` error is a media failure only while a video is playing;
+/// outside playback it is a stray reply and must not fail anything.
+fn event_error_fails_video(playing: bool) -> bool {
+    playing
+}
+
 /// Fade progress in `[0, 1]` for an animation that started at `started`.
 pub(crate) fn progress(now: Instant, started: Instant, total: Duration) -> f32 {
     if total.is_zero() {
@@ -828,8 +849,17 @@ pub(crate) fn progress(now: Instant, started: Instant, total: Duration) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{cover_uv, dip_alpha, loop_file, progress, stall_expired};
+    use super::{cover_uv, dip_alpha, event_error_fails_video, loop_file, progress, stall_expired};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn an_mpv_event_error_fails_only_a_playing_video() {
+        // `wait_event` surfaces `EndFile` with an error (e.g. an unknown
+        // format) as `Err`; while playing that must end the video so the
+        // supervisor can skip it, but a stray error outside playback must not.
+        assert!(event_error_fails_video(true));
+        assert!(!event_error_fails_video(false));
+    }
 
     #[test]
     fn loop_file_maps_the_play_count_to_mpv_semantics() {
