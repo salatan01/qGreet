@@ -174,13 +174,28 @@ into a shared FBO texture, cover-fit draw per output, `play`/`started`/`ended`/`
 exact loop counts, gapless `next`, the dip transition, `audio` gate with a ramp, stall
 watchdog (no frame progress for 4 s while playing = `failed`), hwdec fallback.
 Acceptance:
-- [ ] [S] fixtures play; three screenshots 1 s apart differ; `ended` arrives exactly after
+- [x] [S] fixtures play; three screenshots 1 s apart differ; `ended` arrives exactly after
       `loops` plays (test with `playback: 3` on a 3 s clip: total ~9 s +/- 0.5 s)
-- [ ] [S] corrupt and empty fixtures give `failed`, the supervisor skips them, playback
-      continues
-- [ ] [S] two outputs (headless compositor with two outputs): both show the same frame
-- [ ] [S] with the mpv audio output set to `null`, volume logic and the ramp are exercised
-- [ ] [S] poster: first run captures a poster (file appears, valid, 640 px wide) without a visible hitch (no frame over 33 ms around `started` in the frame log); second run starts with the poster on screen within 150 ms and dissolves into the live video; a deleted/corrupt poster silently falls back to the gradient
+      (evidence: AE 107933 / 3240.86 between 1 s screenshots; `--loops 3` on 3.000 s =
+      8.924 s)
+- [x] [S] corrupt and empty fixtures give `failed`, the supervisor skips them, playback
+      continues (evidence: scan skip of `zz_corrupt.mp4`; supervisor serials 1 valid ended,
+      2 bad failed via the 4 s watchdog and was marked bad, 3/4/5 valid; empty and
+      truncated files log `video failed ... mpv event error: Raw(-17)` standalone)
+- [x] [S] two outputs (headless compositor with two outputs): both show the same frame
+      (evidence: headless sway `HEADLESS-1`/`HEADLESS-2`, 640x360 each, `compare -metric AE`
+      = 10.99 px of 230400; virtual outputs, not two physical monitors)
+- [x] [S] with the mpv audio output set to `null`, volume logic and the ramp are exercised
+      (evidence: `audio enabled (volume is not managed)`, gate `mute=false`, 8 monotonic
+      steps 0.00025 -> 100.0)
+- [x] [S] poster: first run captures a poster (file appears, valid, 640 px wide); second run
+      starts with the poster on screen within 150 ms and dissolves into the live video; a
+      deleted/corrupt poster silently falls back to the gradient (evidence: `QGP1` 640x360,
+      921612 bytes; second run `poster loaded` then `first_frame_ms=146`; missing/corrupt
+      poster logs one warning and still presents a frame)
+- [ ] [U] poster capture adds no frame over 33 ms around `started` on the owner's GPU (the
+      devShell's llvmpipe blocks ~1 s on the first decoded frame even with `poster:false`,
+      so the hitch clause is measured on hardware; steps in `docs/VERIFY-ON-HARDWARE.md`)
 - [ ] [U] hardware decode is active on the owner's GPU (`hwdec-current` logged as
       `vaapi`/`nvdec`/...), CPU use meets the section 7 target
 - [ ] [U] zero-copy interop works (no `Failed to create texture` warnings); if not, record
