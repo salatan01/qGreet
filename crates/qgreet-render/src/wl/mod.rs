@@ -442,6 +442,12 @@ impl Client {
         if args.ipc_fd.is_none() {
             state.dev_no_ui = args.no_ui;
             state.card.blur &= !args.no_blur;
+            // Standalone is the dev/test path: deterministic frames are worth
+            // more there than mpv's dither, which the tests would measure as
+            // noise. The supervisor-driven greeter keeps the default.
+            if let Some(video) = state.video.as_ref() {
+                video.disable_dither();
+            }
             if args.no_ui || args.no_blur {
                 tracing::info!(
                     no_ui = args.no_ui,

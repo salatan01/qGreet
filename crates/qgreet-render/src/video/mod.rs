@@ -217,12 +217,6 @@ impl Video {
             init.set_option("ao", "null")?;
             init.set_option("mute", true)?;
             init.set_option("volume", 0i64)?;
-            // libmpv otherwise adds dither noise, so two presentations of the same
-            // still frame differ by a few LSB. The greeter shows one video at a
-            // time (no gradients to band), and deterministic frames are what the
-            // pixel tests compare.
-            init.set_option("dither-depth", "no")?;
-            init.set_option("temporal-dither", false)?;
             Ok(())
         })?;
 
@@ -307,6 +301,19 @@ impl Video {
     pub(crate) fn set_hwdec(&self, hwdec: &str) {
         if let Err(error) = self.mpv.set_property("hwdec", hwdec.to_owned()) {
             tracing::warn!(%error, hwdec, "mpv rejected the hwdec setting");
+        }
+    }
+
+    /// Standalone dev/tests only: libmpv's temporal dither makes two
+    /// presentations of the same still frame differ by a few LSB, and the M5
+    /// pixel tests compare runs frame for frame. The supervisor-driven greeter
+    /// keeps mpv's default dithering.
+    pub(crate) fn disable_dither(&self) {
+        if let Err(error) = self.mpv.set_property("dither-depth", "no".to_owned()) {
+            tracing::warn!(%error, "mpv rejected dither-depth=no");
+        }
+        if let Err(error) = self.mpv.set_property("temporal-dither", false) {
+            tracing::warn!(%error, "mpv rejected temporal-dither=no");
         }
     }
 
