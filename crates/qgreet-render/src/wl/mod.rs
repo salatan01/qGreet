@@ -9,6 +9,7 @@
 use std::ffi::c_void;
 use std::io;
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
@@ -40,12 +41,13 @@ use wayland_client::{
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
 };
 
-use qgreet_proto::{RendererMsg, SupervisorMsg, exit};
+use qgreet_proto::{RendererMsg, SupervisorMsg, exit, poster::Poster};
 
 use crate::cli;
 use crate::faults::{self, Fault};
-use crate::gl::{Gl, GlError, SurfaceGl};
+use crate::gl::{Frame, Gl, GlError, SurfaceGl, TextureRef};
 use crate::ipc::Ipc;
+use crate::video::{self, Video, VideoMsg};
 
 /// How long the greeter waits for any input capability before failing open.
 const NO_INPUT_GRACE: Duration = Duration::from_secs(5);
@@ -58,6 +60,8 @@ const MAX_WINDOW: (u32, u32) = (1280, 720);
 /// How long the unlock exit path waits for `unlocked` to leave the socket
 /// (`PROTOCOL.md`: a close without it is a crash to the supervisor).
 const UNLOCK_FLUSH: Duration = Duration::from_millis(100);
+/// Main-loop tick: audio ramps, the dip, the poster dissolve and the watchdog.
+const TICK: Duration = Duration::from_millis(16);
 
 /// Why the renderer leaves its event loop. Only `NoLayerShell`, `NoEgl` and
 /// `ProtocolMismatch` are `EXIT_NO_RETRY`; everything else is a clean exit
@@ -136,6 +140,10 @@ struct Pane {
     gl: Option<SurfaceGl>,
     /// Size used when the compositor's configure says "you choose".
     fallback: (u32, u32),
+    /// The last size the compositor configured.
+    size: (u32, u32),
+    /// When this pane last presented a frame (per-output frame timing).
+    last_present: Instant,
 }
 
 impl std::fmt::Debug for Pane {
@@ -192,6 +200,28 @@ pub(crate) struct State {
     /// Start creating panes for hot-plugged outputs once setup is finished.
     hotplug: bool,
     exit: Option<Exit>,
+    /// The one mpv handle; `None` when mpv/EGL init failed (gradient stays).
+    video: Option<Video>,
+    video_init_error: Option<String>,
+    /// The poster that belongs to the pre-picked first video, uploaded before
+    /// the first frame (`docs/ARCHITECTURE.md` 5b).
+    poster: Option<TextureRef>,
+    /// When the first live video started; drives the 150 ms poster dissolve.
+    poster_started: Option<Instant>,
+    /// When the current video change started; drives the 350 ms dip.
+    dip: Option<Instant>,
+    dip_ms: Duration,
+    started_once: bool,
+    /// Standalone `--video` playlist (no `--ipc-fd`).
+    standalone: Option<Standalone>,
+}
+
+/// `--video PATH... --loops N` playback without a supervisor.
+struct Standalone {
+    videos: Vec<PathBuf>,
+    index: usize,
+    loops: u32,
+    serial: u64,
 }
 
 impl std::fmt::Debug for State {
@@ -201,6 +231,7 @@ impl std::fmt::Debug for State {
             .field("panes", &self.panes.len())
             .field("windowed", &self.windowed)
             .field("has_ipc", &self.ipc.is_some())
+            .field("video", &self.video)
             .finish_non_exhaustive()
     }
 }
@@ -287,13 +318,31 @@ impl Client {
         // EGL talks to the real libwayland display; the pointer is valid for as
         // long as the connection lives, which outlives every GL object.
         let display_ptr = conn.backend().display_ptr().cast::<c_void>();
-        let gl = match Gl::new(display_ptr) {
+        let mut gl = match Gl::new(display_ptr) {
             Ok(gl) => gl,
             Err(error) => {
                 tracing::error!(%error, "EGL/GL is unavailable; this host cannot run the greeter");
                 return Err(Setup::Exit(Exit::NoEgl));
             }
         };
+
+        // mpv is optional: without it the greeter still draws the gradient and
+        // can be unlocked. The supervisor is told once (`failed` serial 0).
+        let (video, video_init_error) =
+            match Video::new(&mut gl, display_ptr, args.cache_dir.clone()) {
+                Ok(video) => (Some(video), None),
+                Err(error) => {
+                    tracing::error!(%error, "mpv is unavailable; keeping the gradient");
+                    (None, Some(error.to_string()))
+                }
+            };
+
+        // The poster is loaded before the first frame so the video looks
+        // instant (5b). A missing or corrupt file just means the gradient.
+        let poster = args
+            .poster
+            .as_deref()
+            .and_then(|path| load_poster(&mut gl, path));
 
         let ipc = match args.ipc_fd {
             Some(fd) => match Ipc::from_fd(fd) {
@@ -307,7 +356,7 @@ impl Client {
                 tracing::info!(
                     videos = args.videos.len(),
                     loops = args.loops,
-                    "standalone mode (no --ipc-fd); playback lands in M4"
+                    "standalone mode (no --ipc-fd)"
                 );
                 None
             }
@@ -335,6 +384,14 @@ impl Client {
             next_heartbeat: start + HEARTBEAT,
             hotplug: false,
             exit: None,
+            video,
+            video_init_error,
+            poster,
+            poster_started: None,
+            dip: None,
+            dip_ms: Duration::from_millis(350),
+            started_once: false,
+            standalone: None,
         };
 
         Ok(Self {
@@ -354,6 +411,16 @@ impl Client {
 
         self.state.send_hello();
         self.state.note_existing_capabilities();
+        if let Some(error) = self.state.video_init_error.clone()
+            && let Some(ipc) = self.state.ipc.as_mut()
+        {
+            // serial 0: "mpv itself failed to init", not tied to a video
+            // (`docs/PROTOCOL.md`); the supervisor keeps the gradient.
+            ipc.send(&RendererMsg::Failed {
+                serial: 0,
+                reason: error,
+            });
+        }
 
         let qh = self.event_queue.handle();
         if args.windowed {
@@ -367,6 +434,7 @@ impl Client {
             return Err(Setup::Clean);
         }
         self.state.hotplug = true;
+        self.state.start_standalone(args);
 
         if let Some(exit) = self.state.exit {
             return Err(Setup::Exit(exit));
@@ -412,13 +480,34 @@ impl Client {
             }
         }
 
+        // mpv's update/wakeup callbacks ping this eventfd; the render thread
+        // drains it here. A failure to duplicate it is not fatal: the 16 ms
+        // tick still calls `update()`, only with more latency.
+        if let Some(source_fd) = state
+            .video
+            .as_ref()
+            .and_then(|video| video.wakeup().source_fd().ok())
+        {
+            let source = calloop::generic::Generic::new(
+                source_fd,
+                calloop::Interest::READ,
+                calloop::Mode::Level,
+            );
+            if let Err(error) = handle.insert_source(source, |_, _, state: &mut State| {
+                state.on_video_wakeup();
+                Ok(calloop::PostAction::Continue)
+            }) {
+                tracing::warn!(%error, "cannot watch the mpv eventfd");
+            }
+        }
+
         let wayland = calloop_wayland_source::WaylandSource::new(self.conn, self.event_queue);
         if let Err(error) = wayland.insert(handle) {
             tracing::error!(%error, "cannot watch the Wayland connection; failing open");
             return exit::CLEAN;
         }
 
-        let mut code = exit::CLEAN;
+        let code;
         loop {
             if let Some(exit) = state.exit.take() {
                 code = exit.code();
@@ -428,7 +517,7 @@ impl Client {
             // panic becomes one error log and a non-zero exit (the supervisor
             // restarts), never a hang (`docs/ARCHITECTURE.md` section 9).
             let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                event_loop.dispatch(Some(Duration::from_millis(100)), &mut state)
+                event_loop.dispatch(Some(TICK), &mut state)
             }));
             match dispatched {
                 Ok(Ok(())) => {}
@@ -453,13 +542,23 @@ impl Client {
                 code = exit.code();
                 break;
             }
-            if let Some(exit) = state.check_timers() {
-                state.finish(exit);
-                if let Some(exit) = state.exit.take() {
-                    code = exit.code();
-                }
+            state.tick();
+            if let Some(exit) = state.exit.take() {
+                code = exit.code();
                 break;
             }
+        }
+
+        // Stop mpv, then drop its render context with the share context
+        // current: its GL resources belong to that context group.
+        if let Some(video) = state.video.as_mut() {
+            video.shutdown();
+        }
+        if let Some(video) = state.video.take()
+            && let Some(gl) = state.gl.as_mut()
+            && let Err(error) = gl.with_share_current(|_| drop(video))
+        {
+            tracing::debug!(%error, "could not release the mpv render context cleanly");
         }
 
         tracing::info!(code, "renderer exiting");
@@ -548,14 +647,29 @@ impl State {
                         user_name = ?ui.user_name,
                         blur = ui.blur,
                         audio = ui.audio,
-                        "config received (UI arrives in M5)"
+                        hwdec = %ui.hwdec,
+                        dip_ms = ui.dip_ms,
+                        "config received"
                     );
+                    self.dip_ms = Duration::from_millis(u64::from(ui.dip_ms));
+                    if let Some(video) = self.video.as_mut() {
+                        video.set_hwdec(&ui.hwdec);
+                        video.set_audio_allowed(ui.audio);
+                    }
                 }
-                SupervisorMsg::Play { serial, path, .. } => {
-                    tracing::debug!(serial, %path, "play received; video arrives in M4");
+                SupervisorMsg::Play {
+                    serial,
+                    path,
+                    loops,
+                    next,
+                } => {
+                    self.play_video(serial, &path, loops, next, Instant::now());
                 }
                 SupervisorMsg::Audio { enabled } => {
-                    tracing::debug!(enabled, "audio gate received; audio arrives in M4");
+                    tracing::debug!(enabled, "audio gate received");
+                    if let Some(video) = self.video.as_mut() {
+                        video.set_audio_enabled(enabled, Instant::now());
+                    }
                 }
                 SupervisorMsg::Quit => {
                     // PROTOCOL.md: a rejected `hello` is answered with `quit`,
@@ -575,6 +689,208 @@ impl State {
         if let Some(exit) = exit {
             self.finish(exit);
         }
+    }
+
+    /// `play` from the supervisor (or the standalone playlist). A load failure
+    /// is a `failed` message, never a crash: the gradient stays.
+    fn play_video(
+        &mut self,
+        serial: u64,
+        path: &str,
+        loops: u32,
+        next: Option<String>,
+        now: Instant,
+    ) {
+        let replacement = self.started_once;
+        let Some(video) = self.video.as_mut() else {
+            self.send_renderer(RendererMsg::Failed {
+                serial,
+                reason: "mpv is not available".to_owned(),
+            });
+            return;
+        };
+        match video.play(serial, path, loops, next.as_deref(), now) {
+            Ok(message) => {
+                if replacement {
+                    // Video change: 350 ms dip through the gradient.
+                    self.dip = Some(now);
+                }
+                if let Some(message) = message {
+                    self.on_video_msg(message, now, &mut false);
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, serial, %path, "cannot start the video");
+                video.fail_playback();
+                self.send_renderer(RendererMsg::Failed {
+                    serial,
+                    reason: error.to_string(),
+                });
+            }
+        }
+    }
+
+    fn on_video_msg(&mut self, message: VideoMsg, now: Instant, redraw: &mut bool) {
+        match message {
+            VideoMsg::Started(serial) => {
+                tracing::info!(serial, "video started");
+                self.send_renderer(RendererMsg::Started { serial });
+            }
+            VideoMsg::Ended(serial) => {
+                tracing::info!(serial, "video ended");
+                self.send_renderer(RendererMsg::Ended { serial });
+                if self.standalone.is_some() {
+                    self.advance_standalone(now);
+                }
+            }
+            VideoMsg::Failed(serial, reason) => {
+                tracing::warn!(serial, %reason, "video failed");
+                self.send_renderer(RendererMsg::Failed { serial, reason });
+                *redraw = true;
+            }
+        }
+    }
+
+    fn send_renderer(&mut self, message: RendererMsg) {
+        if let Some(ipc) = self.ipc.as_mut() {
+            ipc.send(&message);
+        }
+    }
+
+    /// The eventfd only wakes the loop; `tick` does the mpv/GL work.
+    fn on_video_wakeup(&mut self) {
+        if let Some(video) = self.video.as_ref() {
+            video.wakeup().drain();
+        }
+    }
+
+    /// One main-loop tick: timers, mpv events/frames, animations, redraws.
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if let Some(exit) = self.check_timers() {
+            self.finish(exit);
+            return;
+        }
+
+        let mut redraw = false;
+        let mut messages = Vec::new();
+        if let Some(video) = self.video.as_mut()
+            && let Some(gl) = self.gl.as_mut()
+        {
+            let service = video.service(gl, now);
+            redraw |= service.drew_frame;
+            messages = service.messages;
+        }
+        for message in messages {
+            tracing::trace!(?message, "tick: handling video message");
+            self.on_video_msg(message, now, &mut redraw);
+        }
+
+        // The poster dissolves into the first live frame (5b); it is only
+        // shown until a video frame actually exists.
+        if !self.started_once && self.video.as_ref().and_then(Video::texture).is_some() {
+            self.started_once = true;
+            if self.poster.is_some() {
+                self.poster_started = Some(now);
+                redraw = true;
+            }
+        }
+        if self.poster_started.is_some() || self.dip.is_some() {
+            redraw = true;
+        }
+        if redraw {
+            self.redraw_panes(now);
+        }
+
+        // Retire finished animations after they were drawn once at their end.
+        if self
+            .dip
+            .is_some_and(|start| now.saturating_duration_since(start) >= self.dip_ms)
+        {
+            self.dip = None;
+        }
+        if self
+            .poster_started
+            .is_some_and(|start| now.saturating_duration_since(start) >= video::POSTER_DISSOLVE)
+        {
+            self.poster_started = None;
+            self.poster = None;
+        }
+    }
+
+    fn current_frame(&self, now: Instant) -> Frame {
+        let mut frame = Frame::gradient();
+        frame.video = self.video.as_ref().and_then(Video::texture);
+        frame.video_alpha = 1.0;
+        if let Some(poster) = self.poster {
+            let fade = self.poster_started.map_or(0.0, |start| {
+                video::progress(now, start, video::POSTER_DISSOLVE)
+            });
+            if fade < 1.0 {
+                frame.poster = Some(poster);
+                frame.poster_alpha = 1.0 - fade;
+                frame.video_alpha = if frame.video.is_some() { fade } else { 0.0 };
+            }
+        }
+        if let Some(start) = self.dip {
+            frame.dip_alpha = video::dip_alpha(now.saturating_duration_since(start), self.dip_ms);
+        }
+        frame
+    }
+
+    fn redraw_panes(&mut self, now: Instant) {
+        let frame = self.current_frame(now);
+        let panes: Vec<(wl_surface::WlSurface, (u32, u32))> = self
+            .panes
+            .iter()
+            .map(|pane| (pane.wl_surface().clone(), pane.size))
+            .collect();
+        for (surface, (width, height)) in panes {
+            self.draw_pane(&surface, width, height, &frame);
+        }
+    }
+
+    /// `--video PATH... --loops N` without a supervisor.
+    fn start_standalone(&mut self, args: &cli::Args) {
+        if self.ipc.is_some() || args.videos.is_empty() {
+            return;
+        }
+        self.standalone = Some(Standalone {
+            videos: args.videos.clone(),
+            index: 0,
+            loops: args.loops,
+            serial: 0,
+        });
+        self.play_standalone(Instant::now());
+    }
+
+    fn play_standalone(&mut self, now: Instant) {
+        let Some(standalone) = self.standalone.as_mut() else {
+            return;
+        };
+        let Some(path) = standalone.videos.get(standalone.index).cloned() else {
+            return;
+        };
+        let next = standalone
+            .videos
+            .get(standalone.index + 1)
+            .map(|path| path.to_string_lossy().into_owned());
+        standalone.serial = standalone.serial.saturating_add(1);
+        let serial = standalone.serial;
+        let loops = standalone.loops;
+        self.play_video(serial, &path.to_string_lossy(), loops, next, now);
+    }
+
+    fn advance_standalone(&mut self, now: Instant) {
+        let Some(standalone) = self.standalone.as_mut() else {
+            return;
+        };
+        standalone.index += 1;
+        if standalone.index >= standalone.videos.len() {
+            tracing::info!("standalone playlist finished");
+            return;
+        }
+        self.play_standalone(now);
     }
 
     fn output_size(&self, output: &wl_output::WlOutput) -> (u32, u32) {
@@ -625,6 +941,8 @@ impl State {
                 output,
                 gl: None,
                 fallback,
+                size: fallback,
+                last_present: Instant::now(),
             });
         } else {
             let Some(layer_shell) = self.layer_shell.as_ref() else {
@@ -648,6 +966,8 @@ impl State {
                 output,
                 gl: None,
                 fallback,
+                size: fallback,
+                last_present: Instant::now(),
             });
         }
     }
@@ -668,15 +988,16 @@ impl State {
         self.add_pane(qh, output);
     }
 
-    /// Create or resize the EGL surface for `surface`, draw one gradient frame
-    /// and report the first presented frame once.
+    /// Create or resize the EGL surface for `surface`, draw one frame and
+    /// report the first presented frame once.
     fn draw_pane(
         &mut self,
         surface: &wl_surface::WlSurface,
-        _qh: &QueueHandle<Self>,
         width: u32,
         height: u32,
+        frame: &Frame,
     ) {
+        let serial = self.video.as_ref().map_or(0, Video::serial);
         let mut creation_failed = false;
         let mut draw_failed = false;
 
@@ -691,6 +1012,7 @@ impl State {
                 (width, height)
             };
             let (width, height) = (width.max(1), height.max(1));
+            pane.size = (width, height);
 
             if pane.gl.is_none() {
                 let ptr = surface.id().as_ptr().cast::<c_void>();
@@ -706,10 +1028,19 @@ impl State {
             }
 
             if !creation_failed && let Some(gl) = pane.gl.as_mut() {
-                let result: Result<(), GlError> = gl.resize(width, height).and_then(|()| gl.draw());
-                if let Err(error) = result {
-                    tracing::error!(%error, "EGL draw failed");
-                    draw_failed = true;
+                let result: Result<(), GlError> =
+                    gl.resize(width, height).and_then(|()| gl.draw(frame));
+                match result {
+                    Ok(()) => {
+                        let now = Instant::now();
+                        let frame_ms = now.saturating_duration_since(pane.last_present).as_millis();
+                        pane.last_present = now;
+                        tracing::debug!(frame_ms, serial, "frame");
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "EGL draw failed");
+                        draw_failed = true;
+                    }
                 }
             }
         }
@@ -737,6 +1068,41 @@ impl State {
         tracing::info!(first_frame_ms, "first frame presented");
         if let Some(ipc) = self.ipc.as_mut() {
             ipc.send(&RendererMsg::FirstFrame);
+        }
+    }
+}
+
+/// Upload the pre-captured poster (`--poster`) before the first frame. Any
+/// failure is logged once and falls back to the gradient: the poster is an
+/// optimisation, never a requirement.
+fn load_poster(gl: &mut Gl, path: &Path) -> Option<TextureRef> {
+    let poster = match Poster::read(path) {
+        Ok(poster) => poster,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "cannot read the poster; using the gradient"
+            );
+            return None;
+        }
+    };
+    match gl.upload_texture(poster.width, poster.height, &poster.rgba) {
+        Ok(texture) => {
+            tracing::info!(
+                path = %path.display(),
+                width = poster.width,
+                height = poster.height,
+                "poster loaded"
+            );
+            Some(TextureRef {
+                texture,
+                aspect: poster.width as f32 / poster.height as f32,
+            })
+        }
+        Err(error) => {
+            tracing::warn!(%error, "cannot upload the poster; using the gradient");
+            None
         }
     }
 }
@@ -891,14 +1257,15 @@ impl LayerShellHandler for State {
     fn configure(
         &mut self,
         _conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
         layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
         let surface = layer.wl_surface().clone();
         let (width, height) = configure.new_size;
-        self.draw_pane(&surface, qh, width, height);
+        let frame = self.current_frame(Instant::now());
+        self.draw_pane(&surface, width, height, &frame);
     }
 }
 
@@ -911,7 +1278,7 @@ impl WindowHandler for State {
     fn configure(
         &mut self,
         _conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
         window: &Window,
         configure: WindowConfigure,
         _serial: u32,
@@ -919,7 +1286,8 @@ impl WindowHandler for State {
         let surface = window.wl_surface().clone();
         let width = configure.new_size.0.map(std::num::NonZeroU32::get);
         let height = configure.new_size.1.map(std::num::NonZeroU32::get);
-        self.draw_pane(&surface, qh, width.unwrap_or(0), height.unwrap_or(0));
+        let frame = self.current_frame(Instant::now());
+        self.draw_pane(&surface, width.unwrap_or(0), height.unwrap_or(0), &frame);
     }
 }
 

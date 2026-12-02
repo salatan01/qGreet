@@ -1,6 +1,5 @@
 //! Bounded cleanup for the optional cached first-frame posters.
 
-use qgreet_proto::poster::key;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -23,14 +22,7 @@ pub enum CacheError {
 
 /// Return the cache key for a video file from its absolute path, size and mtime.
 pub fn video_key(video: &Path) -> Result<String, CacheError> {
-    let absolute = if video.is_absolute() {
-        video.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(video)
-    };
-    let metadata = fs::metadata(&absolute)?;
-    let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    Ok(key(&absolute, metadata.len(), modified))
+    Ok(qgreet_proto::poster::video_key(video)?)
 }
 
 /// Remove orphan poster files and then least-recently-modified posters until
@@ -103,6 +95,7 @@ pub fn cleanup(
 mod tests {
     use super::*;
     use qgreet_proto::poster::Poster;
+    use qgreet_proto::poster::key;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};

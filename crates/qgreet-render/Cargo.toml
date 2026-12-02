@@ -30,3 +30,6 @@ calloop-wayland-source = { workspace = true }
 glutin = { workspace = true }
 glow = { workspace = true }
 raw-window-handle = { workspace = true }
+libmpv2 = { workspace = true }
+libc = { workspace = true }
+rustix = { workspace = true }

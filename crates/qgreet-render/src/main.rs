@@ -6,11 +6,14 @@
 //! `catch_unwind`, so a panic is an error log plus a non-zero exit, never a
 //! hang.
 
+mod audio;
 mod cli;
 mod faults;
 mod gl;
 mod ipc;
+mod locale;
 mod logging;
+mod video;
 mod wl;
 
 use std::panic::AssertUnwindSafe;
@@ -20,8 +23,15 @@ fn main() {
     // The clock starts before anything else so the first-frame log measures the
     // whole renderer start, not just the event loop.
     let start = Instant::now();
+    // libmpv requires LC_NUMERIC=C. `setlocale` is process-global and not
+    // thread-safe, so this runs before `wl::run` spawns any thread or libmpv is
+    // created; a failure only degrades video, so it is logged and we carry on.
+    let locale_error = locale::ensure_numeric_locale().err();
     logging::install_panic_hook();
     logging::init("info");
+    if let Some(error) = locale_error {
+        tracing::warn!(%error, "cannot set LC_NUMERIC=C; libmpv may fail to initialise");
+    }
 
     let args = cli::Args::parse(std::env::args().skip(1));
     let code = match std::panic::catch_unwind(AssertUnwindSafe(|| wl::run(args, start))) {

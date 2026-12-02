@@ -150,6 +150,20 @@ fn checked_pixel_bytes(width: u32, height: u32) -> Result<usize, PosterError> {
     Ok(bytes)
 }
 
+/// Cache key for a video file from its absolute path, size and mtime. The
+/// renderer and the supervisor must derive the same file name, so the rule
+/// lives next to the poster format instead of in either binary.
+pub fn video_key(video: &Path) -> std::io::Result<String> {
+    let absolute = if video.is_absolute() {
+        video.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(video)
+    };
+    let metadata = fs::metadata(&absolute)?;
+    let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+    Ok(key(&absolute, metadata.len(), modified))
+}
+
 /// Cache key for (absolute path, size, mtime): FNV-1a 128, lowercase hex.
 pub fn key(path: &Path, size: u64, mtime: SystemTime) -> String {
     const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
@@ -321,5 +335,18 @@ mod tests {
             let bytes = p.encode().expect("encode");
             proptest::prop_assert_eq!(Poster::decode(&bytes).expect("decode"), p);
         }
+    }
+
+    #[test]
+    fn video_key_is_stable_and_follows_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.mp4");
+        fs::write(&path, b"one").expect("write");
+        let first = video_key(&path).expect("key");
+        assert_eq!(first, video_key(&path).expect("key"));
+        assert_eq!(first.len(), 32);
+        fs::write(&path, b"two, longer").expect("write");
+        assert_ne!(first, video_key(&path).expect("key"));
+        assert!(video_key(&dir.path().join("missing.mp4")).is_err());
     }
 }
