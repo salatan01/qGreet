@@ -108,26 +108,48 @@ read-back verification, `QGREET_DRY_VOLUME` (never spawns `wpctl`) and the `QGRE
 Deliverable: the supervisor exactly as in `docs/ARCHITECTURE.md` section 6, plus the fake
 renderer. CLI: `qgreetd [--windowed] [--render PATH] [--config PATH] [--once]`.
 Acceptance (all with `qgreet-fake-render`, in `crates/qgreetd/tests/`):
-- [ ] [S] normal run: Hello -> Config -> Play(serial 1) -> Ended -> Play(serial 2); history
+- [x] [S] normal run: Hello -> Config -> Play(serial 1) -> Ended -> Play(serial 2); history
       file is written before each Play
-- [ ] [S] crash x1: restarts; crash x3 within 60 s: supervisor exits 0 and logs why
-- [ ] [S] hang (no heartbeat): killed within 5-6 s, counted as a failure
-- [ ] [S] never sends Hello: counted as failure after 5 s
-- [ ] [S] exit code 10: no restart, supervisor exits 0
-- [ ] [S] exit code 0 / `unlocked`: supervisor exits 0, no restart
-- [ ] [S] SIGTERM: sends Quit, waits <= 1 s, kills if needed, exits 0
-- [ ] [S] stale-serial events are ignored; `Failed` marks the file bad and picks the next
-- [ ] [S] config hot reload changes `videoDirectory` while running: next Play comes from the
+- [x] [S] crash x1: restarts; crash x3 within 60 s: supervisor exits 0 and logs why
+- [x] [S] hang (no heartbeat): killed within 5-6 s, counted as a failure
+- [x] [S] never sends Hello: counted as failure after 5 s
+- [x] [S] exit code 10: no restart, supervisor exits 0
+- [x] [S] exit code 0 / `unlocked`: supervisor exits 0, no restart
+- [x] [S] SIGTERM: sends Quit, waits <= 1 s, kills if needed, exits 0
+- [x] [S] stale-serial events are ignored; `Failed` marks the file bad and picks the next
+- [x] [S] config hot reload changes `videoDirectory` while running: next Play comes from the
       new set
-- [ ] [S] on every exit path (unlock, quit, crash-loop fail-open, SIGTERM) `pending` is written before exit; at the next start the first `play` is the pending video and `--poster`/`--cache-dir` are passed only if the file exists
-- [ ] [S] `QGREET_DRY_VOLUME=1` run never executes `wpctl` (assert with a fake that fails
+- [x] [S] on every exit path (unlock, quit, crash-loop fail-open, SIGTERM) `pending` is written before exit; at the next start the first `play` is the pending video and `--poster`/`--cache-dir` are passed only if the file exists
+- [x] [S] `QGREET_DRY_VOLUME=1` run never executes `wpctl` (assert with a fake that fails
       the test if invoked); with a fake `wpctl` and no dry-run, `Audio{enabled:true}` is
       sent only after read-back matches; if it never matches, Audio is never enabled
-- [ ] [S] `READY=1` sent at first frame or after 5 s (use a fake notify socket)
-- [ ] [S] `maxLifetimeSec` elapsed -> `quit` sent, supervisor exits 0; `volume: null` -> `Audio{enabled:true}` right after Hello; dry-run -> audio never enabled
-- [ ] [S] source change while `playback: 0`: a new `play` from the new set is sent immediately
-- [ ] [S] full exit on unlock: after `unlocked`, the supervisor and every child it spawned (the whole process group) are gone within 1 s, exit code 0, nothing left running
-- [ ] [S] `cargo tree -p qgreetd` has no wayland/glutin/glow/mpv/cosmic crates
+- [x] [S] `READY=1` sent at first frame or after 5 s (use a fake notify socket)
+- [x] [S] `maxLifetimeSec` elapsed -> `quit` sent, supervisor exits 0; `volume: null` -> `Audio{enabled:true}` right after Hello; dry-run -> audio never enabled
+- [x] [S] source change while `playback: 0`: a new `play` from the new set is sent immediately
+- [x] [S] full exit on unlock: after `unlocked`, the supervisor and every child it spawned (the whole process group) are gone within 1 s, exit code 0, nothing left running
+- [x] [S] `cargo tree -p qgreetd` has no wayland/glutin/glow/mpv/cosmic crates
+
+Evidence (2026-12-02): `just check` -> `122 tests run: 122 passed` (fmt + clippy
+`-D warnings` + nextest); `cargo tree -p qgreetd | grep -Ei 'wayland|glutin|glow|mpv|cosmic'`
+is empty. A scripted `--once` run logged `renderer spawned ... elapsed_ms=1` (inside the
+30 ms target). Test names: `normal_run_hello_config_play_ended_play_and_history_before_play`,
+`one_crash_restarts_and_plays`, `three_crashes_within_60s_fail_open`,
+`crash_loop_fail_open_writes_pending`, `missing_heartbeats_are_killed_within_five_to_six_seconds`,
+`never_hello_counts_as_a_failure_after_five_seconds`,
+`a_renderer_that_closes_the_socket_is_restarted_as_a_crash`,
+`exit_code_10_and_clean_exit_do_not_restart`, `unlocked_exits_zero_and_leaves_pending`,
+`once_plays_one_video_then_quits`, `sigterm_sends_quit_and_exits_within_one_second`,
+`ignore_quit_is_killed_after_the_one_second_grace`, `stale_serial_events_are_ignored`,
+`failed_video_is_marked_bad_and_the_next_plays`,
+`config_hot_reload_of_ui_settings_does_not_replay`,
+`source_change_while_playback_zero_plays_the_new_set_immediately`,
+`pending_is_replayed_and_poster_args_follow_the_cache_file`,
+`dry_run_never_invokes_wpctl_and_never_enables_audio`,
+`audio_is_enabled_only_after_volume_read_back`,
+`audio_stays_muted_when_the_read_back_never_matches`,
+`ready_is_sent_after_five_seconds_without_a_first_frame`,
+`max_lifetime_quits_cleanly_and_writes_pending`,
+`unlock_takes_the_whole_process_group_with_it`.
 
 ## M3 - Renderer skeleton (`qgreet-render`)
 
