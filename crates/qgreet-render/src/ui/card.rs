@@ -247,7 +247,7 @@ impl Card {
         }
 
         let clock_size = layout.clock_size * scale;
-        let clock_top = top - welcome_height - pad * 0.35;
+        let clock_top = top - welcome_height - pad * 0.20;
         let clock_run = self.run(gl, Role::Clock, &clock, clock_size, Weight::LIGHT);
         let clock_height = clock_run.as_ref().map_or(0.0, |run| run.height);
         if let Some(run) = clock_run {
@@ -272,7 +272,7 @@ impl Card {
 
         // Bottom block: hint, chevron, avatar + name.
         let hint_size = layout.hint_size * scale;
-        let hint_top = card.y * scale + pad * 0.45;
+        let hint_top = card.y * scale + pad * 0.32;
         let hint_run = self.run(gl, Role::Hint, "Swipe up", hint_size, Weight::NORMAL);
         let hint_height = hint_run.as_ref().map_or(0.0, |run| run.height);
         if let Some(run) = hint_run {
@@ -284,7 +284,7 @@ impl Card {
         }
 
         let chevron_size = layout.chevron_size * scale;
-        let chevron_bottom = hint_top + hint_height + pad * 0.22;
+        let chevron_bottom = hint_top + hint_height + pad * 0.18;
         // The chevron drifts up and down; the rest of the card stays put.
         let phase = now.timestamp_subsec_millis() as f32 / 1000.0;
         let bob = (phase * std::f32::consts::TAU * theme::CHEVRON_BOB_HZ).sin()
@@ -296,7 +296,7 @@ impl Card {
         let avatar_x = left;
         // Anchor the avatar row under the date and above the chevron, so a
         // taller top block can never make the name collide with the date.
-        let above_chevron = chevron_bottom + chevron_size + pad * 0.35;
+        let above_chevron = chevron_bottom + chevron_size + pad * 0.28;
         let avatar_y = (date_bottom - pad * 0.45 - avatar).max(above_chevron);
         scene.shapes.push(ShapeDraw {
             quad: Quad::rect(avatar_x, avatar_y, avatar, avatar),
