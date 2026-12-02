@@ -56,6 +56,28 @@ pub(crate) struct Gl {
     share: Option<NotCurrentContext>,
     /// Entry points loaded once while the share context was current.
     share_gl: glow::Context,
+    /// Countdown to the next `glGetError` drain on the share context.
+    share_error_countdown: u32,
+}
+
+/// Check `glGetError` every this many frames and share-context calls. Doing it
+/// every time would force a pipeline flush; an error stays latched until it is
+/// read, so a slower cadence still catches every one.
+const GL_ERROR_CHECK_INTERVAL: u32 = 30;
+
+/// Report latched GL errors. `glGetError` clears one error per call, so drain a
+/// bounded number and never spin on a broken driver. Errors are never fatal:
+/// the greeter must keep running, but they have to be visible in the log.
+fn drain_gl_errors(gl: &glow::Context, context: &'static str) {
+    for _ in 0..8 {
+        // SAFETY: `gl` is the context current on this thread, which is what
+        // `glGetError` requires.
+        let code = unsafe { gl.get_error() };
+        if code == glow::NO_ERROR {
+            return;
+        }
+        tracing::warn!(code = format_args!("{code:#06x}"), context, "GL error");
+    }
 }
 
 impl std::fmt::Debug for Gl {
@@ -106,6 +128,7 @@ impl Gl {
             config,
             share: Some(glutin::context::NotCurrentContext::Egl(share)),
             share_gl,
+            share_error_countdown: 0,
         })
     }
 
@@ -123,6 +146,11 @@ impl Gl {
         let share = self.share.take().ok_or(GlError::ContextLost)?;
         let current = make_surfaceless_current(share)?;
         let out = f(&self.share_gl);
+        self.share_error_countdown = self.share_error_countdown.saturating_sub(1);
+        if self.share_error_countdown == 0 {
+            self.share_error_countdown = GL_ERROR_CHECK_INTERVAL;
+            drain_gl_errors(&self.share_gl, "share");
+        }
         let share = current.make_not_current()?;
         self.share = Some(glutin::context::NotCurrentContext::Egl(share));
         Ok(out)
@@ -209,6 +237,7 @@ impl Gl {
             blur_uniforms,
             glass: None,
             glass_failed: false,
+            error_countdown: 0,
             width,
             height,
         })
@@ -1487,6 +1516,8 @@ pub(crate) struct SurfaceGl {
     /// A failed allocation is logged once and the tint fallback is used from
     /// then on: a blur problem must never take the greeter down.
     glass_failed: bool,
+    /// Countdown to the next `glGetError` drain after a frame.
+    error_countdown: u32,
     width: NonZeroU32,
     height: NonZeroU32,
 }
@@ -1604,6 +1635,13 @@ impl SurfaceGl {
 
             self.gl.bind_vertex_array(None);
             self.gl.disable(glow::BLEND);
+        }
+        // Cheap enough every 30 frames and still catches anything a draw
+        // command dropped. Never fails the frame: fail open.
+        self.error_countdown = self.error_countdown.saturating_sub(1);
+        if self.error_countdown == 0 {
+            self.error_countdown = GL_ERROR_CHECK_INTERVAL;
+            drain_gl_errors(&self.gl, "draw");
         }
     }
 
