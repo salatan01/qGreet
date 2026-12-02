@@ -242,7 +242,10 @@ impl Gl {
         }
     }
 
-    /// Upload RGBA8 pixels (top row first) into a shared texture.
+    /// Upload RGBA8 pixels (top row first) into a shared texture. The rows are
+    /// reversed because the full-screen shader samples `v_uv.y = 0` at the
+    /// bottom, and GL's first texture row is `v = 0`; the video FBO is already
+    /// bottom-up, so only an uploaded image needs the flip.
     pub(crate) fn upload_texture(
         &mut self,
         width: u32,
@@ -250,10 +253,11 @@ impl Gl {
         rgba: &[u8],
     ) -> Result<glow::Texture, GlError> {
         let (width, height) = nonzero_size(width, height)?;
+        let bottom_up = rows_bottom_up(rgba, width.get());
         self.with_share_current(|gl| {
-            // SAFETY: the share context is current; `rgba` is exactly w*h*4
-            // bytes (checked by the poster decoder).
-            unsafe { create_rgba_texture(gl, width.get(), height.get(), Some(rgba)) }
+            // SAFETY: the share context is current; `bottom_up` is exactly
+            // w*h*4 bytes (checked by the poster decoder).
+            unsafe { create_rgba_texture(gl, width.get(), height.get(), Some(&bottom_up)) }
         })?
     }
 
@@ -502,6 +506,21 @@ impl std::fmt::Debug for VideoFbo {
 ///
 /// # Safety
 /// A GL context must be current on this thread.
+/// Reverse the row order of top-first RGBA8 pixels so GL samples them upright
+/// (`v = 0` is the bottom of a texture). A malformed length is returned
+/// unchanged; the poster decoder already rejects those before upload.
+fn rows_bottom_up(rgba: &[u8], width: u32) -> Vec<u8> {
+    let row = width as usize * 4;
+    if row == 0 || !rgba.len().is_multiple_of(row) {
+        return rgba.to_vec();
+    }
+    let mut bottom_up = Vec::with_capacity(rgba.len());
+    for chunk in rgba.chunks_exact(row).rev() {
+        bottom_up.extend_from_slice(chunk);
+    }
+    bottom_up
+}
+
 unsafe fn create_rgba_texture(
     gl: &glow::Context,
     width: u32,
@@ -867,7 +886,19 @@ fn poll_result(status: u32) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Api, fragment_source, poll_result, vertex_source};
+    use super::{Api, fragment_source, poll_result, rows_bottom_up, vertex_source};
+
+    #[test]
+    fn uploaded_rows_are_reversed_for_gl_sampling() {
+        // 2x2, top row 1,2 and bottom row 3,4 -> bottom row first.
+        let rgba = [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4];
+        assert_eq!(
+            rows_bottom_up(&rgba, 2),
+            vec![3, 3, 3, 3, 4, 4, 4, 4, 1, 1, 1, 1, 2, 2, 2, 2]
+        );
+        // A width that does not divide the buffer is passed through.
+        assert_eq!(rows_bottom_up(&rgba, 3), rgba.to_vec());
+    }
 
     #[test]
     fn fence_poll_treats_only_signaled_as_ready() {
