@@ -53,6 +53,9 @@ const HEARTBEAT: Duration = Duration::from_secs(1);
 const FALLBACK_SIZE: (u32, u32) = (1280, 720);
 /// Largest dev window created with `--windowed`.
 const MAX_WINDOW: (u32, u32) = (1280, 720);
+/// How long the unlock exit path waits for `unlocked` to leave the socket
+/// (`PROTOCOL.md`: a close without it is a crash to the supervisor).
+const UNLOCK_FLUSH: Duration = Duration::from_millis(100);
 
 /// Why the renderer leaves its event loop. Only `NoLayerShell`, `NoEgl` and
 /// `ProtocolMismatch` are `EXIT_NO_RETRY`; everything else is a clean exit
@@ -434,16 +437,18 @@ impl Client {
 
 impl State {
     fn finish(&mut self, exit: Exit) {
-        if self.exit.is_some() {
+        if !first_exit(&mut self.exit, exit) {
             return;
         }
         if exit == Exit::Unlocked
             && let Some(ipc) = self.ipc.as_mut()
         {
             ipc.send(&RendererMsg::Unlocked);
+            // Give the line a bounded chance to leave a full buffer; otherwise
+            // the supervisor sees "closed without unlocked" and restarts us.
+            ipc.flush_for(UNLOCK_FLUSH);
         }
         tracing::info!(?exit, "leaving the greeter");
-        self.exit = Some(exit);
     }
 
     fn send_hello(&mut self) {
@@ -464,17 +469,13 @@ impl State {
     }
 
     fn note_existing_capabilities(&mut self) {
-        for seat in self.seats.seats().collect::<Vec<_>>() {
-            if let Some(info) = self.seats.info(&seat)
-                && (info.has_keyboard || info.has_pointer || info.has_touch)
-            {
-                self.any_input = true;
-            }
-        }
+        // `new_capability` creates the handles during the first roundtrip and is
+        // the only authority for `any_input`; counting a capability here would
+        // re-introduce the hole where a failed handle suppresses fail-open.
         if !self.any_input {
             tracing::debug!(
                 grace_s = NO_INPUT_GRACE.as_secs(),
-                "no input capability yet"
+                "no usable input capability yet"
             );
         }
     }
@@ -502,10 +503,12 @@ impl State {
             Some(ipc) => ipc.read_messages(),
             None => return,
         };
-        if self.ipc.as_ref().is_some_and(Ipc::is_closed) {
-            self.finish(Exit::SupervisorGone);
-            return;
-        }
+        let closed = self.ipc.as_ref().is_some_and(Ipc::is_closed);
+
+        // Decide the exit *before* the side effects, but from the whole batch:
+        // a `quit` decoded alongside EOF must still win over "supervisor gone".
+        let exit = batch_exit(&messages, closed, self.hello_protocol);
+
         for message in messages {
             match message {
                 SupervisorMsg::Config { ui } => {
@@ -532,13 +535,13 @@ impl State {
                             expected = qgreet_proto::PROTOCOL_VERSION,
                             "quit after a mismatched hello (protocol mismatch)"
                         );
-                        self.finish(Exit::ProtocolMismatch);
-                    } else {
-                        self.finish(Exit::Quit);
                     }
-                    break;
                 }
             }
+        }
+
+        if let Some(exit) = exit {
+            self.finish(exit);
         }
     }
 
@@ -680,7 +683,7 @@ impl State {
         }
 
         if creation_failed {
-            self.exit = Some(Exit::NoEgl);
+            self.finish(Exit::NoEgl);
         } else if draw_failed {
             self.finish(Exit::CompositorGone);
         } else {
@@ -701,6 +704,43 @@ impl State {
         if let Some(ipc) = self.ipc.as_mut() {
             ipc.send(&RendererMsg::FirstFrame);
         }
+    }
+}
+
+/// The exit a batch of supervisor messages implies. A decoded `quit` must win
+/// over the EOF that may follow it in the same read: the supervisor's last word
+/// is the difference between `EXIT_NO_RETRY` and a clean 0.
+fn batch_exit(messages: &[SupervisorMsg], closed: bool, announced: u32) -> Option<Exit> {
+    if messages
+        .iter()
+        .any(|message| matches!(message, SupervisorMsg::Quit))
+    {
+        return Some(if announced == qgreet_proto::PROTOCOL_VERSION {
+            Exit::Quit
+        } else {
+            Exit::ProtocolMismatch
+        });
+    }
+    closed.then_some(Exit::SupervisorGone)
+}
+
+/// Record an exit reason only when none is set. The first reason wins: a later
+/// hot-plug EGL failure may never turn an unlock (0) into a retry-block (10).
+fn first_exit(slot: &mut Option<Exit>, exit: Exit) -> bool {
+    if slot.is_some() {
+        return false;
+    }
+    *slot = Some(exit);
+    true
+}
+
+/// A seat capability suppresses the no-input fail-open only once its handler
+/// exists: a broken keymap that fails `get_keyboard` must not leave a greeter no
+/// key can dismiss. Touch needs no handler in M3, so it always counts.
+fn capability_counts(capability: Capability, handler_created: bool) -> bool {
+    match capability {
+        Capability::Touch => true,
+        _ => handler_created,
     }
 }
 
@@ -849,17 +889,41 @@ impl SeatHandler for State {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        self.any_input = true;
         match capability {
-            Capability::Keyboard => match self.seats.get_keyboard(qh, &seat, None) {
-                Ok(keyboard) => self.keyboards.push(keyboard),
-                Err(error) => tracing::warn!(%error, "cannot create the keyboard handle"),
-            },
-            Capability::Pointer => match self.seats.get_pointer(qh, &seat) {
-                Ok(pointer) => self.pointers.push(pointer),
-                Err(error) => tracing::warn!(%error, "cannot create the pointer handle"),
-            },
+            Capability::Keyboard => {
+                let created = match self.seats.get_keyboard(qh, &seat, None) {
+                    Ok(keyboard) => {
+                        self.keyboards.push(keyboard);
+                        true
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot create the keyboard handle");
+                        false
+                    }
+                };
+                if capability_counts(capability, created) {
+                    self.any_input = true;
+                }
+            }
+            Capability::Pointer => {
+                let created = match self.seats.get_pointer(qh, &seat) {
+                    Ok(pointer) => {
+                        self.pointers.push(pointer);
+                        true
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot create the pointer handle");
+                        false
+                    }
+                };
+                if capability_counts(capability, created) {
+                    self.any_input = true;
+                }
+            }
             Capability::Touch => {
+                if capability_counts(capability, false) {
+                    self.any_input = true;
+                }
                 tracing::debug!("touch capability present; drag unlock arrives in M5");
             }
             _ => {}
@@ -997,3 +1061,64 @@ impl ProvidesRegistryState for State {
 
 delegate_registry!(State);
 delegate_dispatch2!(State);
+
+#[cfg(test)]
+mod tests {
+    use super::{Exit, batch_exit, capability_counts, first_exit};
+    use qgreet_proto::{PROTOCOL_VERSION, SupervisorMsg};
+    use smithay_client_toolkit::seat::Capability;
+
+    #[test]
+    fn a_quit_that_ends_the_batch_wins_over_the_eof() {
+        // The supervisor writes `quit` and may close in the same read; the
+        // decoded quit must still decide the exit code.
+        assert_eq!(
+            batch_exit(&[SupervisorMsg::Quit], true, PROTOCOL_VERSION),
+            Some(Exit::Quit)
+        );
+        assert_eq!(
+            batch_exit(&[SupervisorMsg::Quit], true, PROTOCOL_VERSION + 1),
+            Some(Exit::ProtocolMismatch)
+        );
+        // EOF with no quit is a supervisor that vanished.
+        assert_eq!(
+            batch_exit(
+                &[SupervisorMsg::Audio { enabled: true }],
+                true,
+                PROTOCOL_VERSION
+            ),
+            Some(Exit::SupervisorGone)
+        );
+        // Still connected, nothing terminal in the batch.
+        assert_eq!(
+            batch_exit(
+                &[SupervisorMsg::Audio { enabled: true }],
+                false,
+                PROTOCOL_VERSION
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_first_exit_reason_is_kept() {
+        // An unlock (0) must never be overwritten by a later retry-block (10).
+        let mut exit = Some(Exit::Unlocked);
+        assert!(!first_exit(&mut exit, Exit::NoEgl));
+        assert_eq!(exit, Some(Exit::Unlocked));
+
+        let mut exit = None;
+        assert!(first_exit(&mut exit, Exit::NoEgl));
+        assert_eq!(exit, Some(Exit::NoEgl));
+    }
+
+    #[test]
+    fn a_capability_counts_only_when_its_handler_exists() {
+        assert!(capability_counts(Capability::Keyboard, true));
+        assert!(!capability_counts(Capability::Keyboard, false));
+        assert!(capability_counts(Capability::Pointer, true));
+        assert!(!capability_counts(Capability::Pointer, false));
+        // Touch needs no handler in M3, so it always counts.
+        assert!(capability_counts(Capability::Touch, false));
+    }
+}

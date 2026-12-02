@@ -7,6 +7,7 @@
 use std::io::{self, Read, Write};
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 use qgreet_proto::{MAX_LINE, RendererMsg, SupervisorMsg, decode_line, encode_line};
 
@@ -79,6 +80,20 @@ impl Ipc {
                     self.closed = true;
                 }
             }
+        }
+    }
+
+    /// Flush with a bounded wait. Used on the unlock exit path: the supervisor
+    /// treats a close without `unlocked` as a crash, so the line must leave the
+    /// buffer before the process exits.
+    pub fn flush_for(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.flush();
+            if self.outbox.is_empty() || self.closed || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -183,5 +198,81 @@ mod tests {
         use std::io::Read;
         supervisor.read_exact(&mut line).expect("read");
         assert_eq!(&line, expected);
+    }
+
+    #[test]
+    fn flush_for_delivers_a_line_queued_behind_a_full_buffer() {
+        let (mut ipc, mut supervisor) = pair();
+        // Fill the kernel send buffer. `send` then stops at WouldBlock and the
+        // remaining bytes stay in the outbox.
+        let mut sent = 0u32;
+        while ipc.outbox.is_empty() && sent < 1_000_000 {
+            ipc.send(&RendererMsg::Heartbeat);
+            sent += 1;
+        }
+        assert!(
+            !ipc.outbox.is_empty(),
+            "the send buffer never filled; the test is not exercising WouldBlock"
+        );
+
+        ipc.send(&RendererMsg::Unlocked);
+
+        // Drain the supervisor end so the socket accepts writes again.
+        let mut drained = Vec::new();
+        drain(&mut supervisor, &mut drained);
+
+        ipc.flush_for(std::time::Duration::from_secs(2));
+        assert!(ipc.outbox.is_empty(), "the outbox was not drained");
+
+        drain(&mut supervisor, &mut drained);
+        let text = String::from_utf8_lossy(&drained);
+        assert!(
+            text.ends_with("{\"type\":\"unlocked\"}\n"),
+            "the unlock line was not delivered last: ...{}",
+            &text[text.len().saturating_sub(80)..]
+        );
+    }
+
+    #[test]
+    fn flush_for_respects_the_timeout() {
+        let (mut ipc, _supervisor) = pair();
+        let mut sent = 0u32;
+        while ipc.outbox.is_empty() && sent < 1_000_000 {
+            ipc.send(&RendererMsg::Heartbeat);
+            sent += 1;
+        }
+        assert!(!ipc.outbox.is_empty(), "the send buffer never filled");
+
+        let started = std::time::Instant::now();
+        ipc.flush_for(std::time::Duration::from_millis(50));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "flush_for did not respect its deadline"
+        );
+        assert!(
+            !ipc.outbox.is_empty(),
+            "a full socket cannot be flushed without a reader"
+        );
+    }
+
+    fn drain(stream: &mut std::os::unix::net::UnixStream, out: &mut Vec<u8>) {
+        use std::io::Read;
+        stream.set_nonblocking(true).expect("nonblocking");
+        let mut buffer = [0u8; 65536];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(filled) => {
+                    out.extend_from_slice(
+                        buffer
+                            .get(..filled)
+                            .expect("read count is within the buffer"),
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
     }
 }

@@ -12,9 +12,12 @@ fmt-check:
     cargo fmt --all -- --check
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
+    # keep the fault injector compiling; it is cfg'd out of the default build
+    cargo clippy -p qgreet-render --features fault-injection --all-targets -- -D warnings
 test:
     cargo build -q -p qgreet-fake-render
     cargo nextest run --workspace
+    cargo nextest run -p qgreet-render --features fault-injection
 build:
     cargo build --workspace --release
 
