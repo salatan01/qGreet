@@ -13,6 +13,7 @@ fmt-check:
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
 test:
+    cargo build -q -p qgreet-fake-render
     cargo nextest run --workspace
 build:
     cargo build --workspace --release

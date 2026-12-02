@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+thiserror = { workspace = true }
 qgreet-proto = { workspace = true }
 qgreet-core = { workspace = true }
 serde_json = { workspace = true }
@@ -20,6 +21,7 @@ tracing-journald = { workspace = true }
 rustix = { workspace = true }
 signal-hook = { workspace = true }
 sd-notify = { workspace = true }
+fastrand = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

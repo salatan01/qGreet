@@ -412,6 +412,7 @@ version = "0.3.0"
 name = "qgreetd"
 version = "0.3.0"
 dependencies = [
+ "fastrand",
  "qgreet-core",
  "qgreet-proto",
  "rustix",
@@ -419,6 +420,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "tempfile",
+ "thiserror",
  "tracing",
  "tracing-journald",
  "tracing-subscriber",
