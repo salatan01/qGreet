@@ -1,29 +1,141 @@
 #!/usr/bin/env bash
-# Run a command against a headless Wayland compositor (weston) with software GL.
+# Run a command against a headless Wayland compositor with software GL.
+#
 #   scripts/headless.sh -- cargo run -p qgreet-render -- --windowed
 #   scripts/headless.sh --shot shots/t3.png --after 3 -- <cmd...>
-# Exposes WAYLAND_DISPLAY to the command; optional grim screenshot after N seconds.
+#   scripts/headless.sh --outputs 2 -- <cmd...>
+#   scripts/headless.sh --compositor weston -- wayland-info
+#
+# Default compositor: sway (headless backend). It is the only one in the devShell that
+# implements zwlr_layer_shell_v1 *and* exposes a wl_seat, so it carries the layer-shell
+# and input tests (docs/ARCHITECTURE.md section 9).
+# weston is kept as the negative case: it has no layer-shell global and no seat, which is
+# exactly what the "no layer-shell -> exit 10" test needs.
+#
+# Exposes WAYLAND_DISPLAY (and SWAYSOCK for sway) to the command. With --shot, grim takes a
+# screenshot after N seconds in the background.
 set -euo pipefail
-shot=""; after=3
+
+compositor="sway"
+shot=""
+after=3
+outputs=1
+size="1280x720"
+
+usage() {
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --shot) shot="$2"; shift 2;;
-    --after) after="$2"; shift 2;;
-    --) shift; break;;
-    *) break;;
+    --compositor) compositor="$2"; shift 2 ;;
+    --shot) shot="$2"; shift 2 ;;
+    --after) after="$2"; shift 2 ;;
+    --outputs) outputs="$2"; shift 2 ;;
+    --size) size="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    *) break ;;
   esac
 done
-sock="qgreet-test-$$"
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$(mktemp -d)}"
+
+if [ $# -eq 0 ]; then
+  echo "headless.sh: no command given (use -- <cmd...>)" >&2
+  exit 2
+fi
+
+width="${size%x*}"
+height="${size#*x}"
+
+# A private runtime dir makes the compositor's socket unambiguous.
+runtime="$(mktemp -d "${TMPDIR:-/tmp}/qgreet-headless-XXXXXX")"
+export XDG_RUNTIME_DIR="$runtime"
 export LIBGL_ALWAYS_SOFTWARE=1
-weston --backend=headless --socket="$sock" --width=1280 --height=720 --no-config \
-  >"$XDG_RUNTIME_DIR/weston.log" 2>&1 &
-wpid=$!
-trap 'kill $wpid 2>/dev/null || true' EXIT
-for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/$sock" ] && break; sleep 0.1; done
-export WAYLAND_DISPLAY="$sock"
+
+cpid=""
+cleanup() {
+  if [ -n "$cpid" ]; then
+    kill "$cpid" 2>/dev/null || true
+    wait "$cpid" 2>/dev/null || true
+  fi
+  rm -rf "$runtime"
+}
+trap cleanup EXIT
+
+wait_for_socket() {
+  local sock="$1"
+  for _ in $(seq 100); do
+    [ -S "$runtime/$sock" ] && return 0
+    if [ -n "$cpid" ] && ! kill -0 "$cpid" 2>/dev/null; then
+      echo "headless.sh: $compositor exited during startup:" >&2
+      cat "$runtime/$compositor.log" >&2 || true
+      return 1
+    fi
+    sleep 0.1
+  done
+  echo "headless.sh: timed out waiting for $compositor socket $sock" >&2
+  cat "$runtime/$compositor.log" >&2 || true
+  return 1
+}
+
+case "$compositor" in
+  sway)
+    # No physical input devices; a seat (seat0) still exists, and wtype/uinput can inject.
+    export WLR_BACKENDS=headless
+    export WLR_LIBINPUT_NO_DEVICES=1
+    export WLR_RENDERER_ALLOW_SOFTWARE=1
+    export WLR_HEADLESS_OUTPUTS="$outputs"
+    cat > "$runtime/sway.conf" <<EOF
+output * resolution $size
+gaps inner 0
+gaps outer 0
+default_border none
+focus_follows_mouse no
+EOF
+    sway -c "$runtime/sway.conf" > "$runtime/sway.log" 2>&1 &
+    cpid=$!
+    # sway lets the Wayland library pick the socket name; with a fresh runtime dir the only
+    # wayland-* socket is ours.
+    sock=""
+    for _ in $(seq 100); do
+      for s in "$runtime"/wayland-*; do
+        case "$s" in *.lock) continue ;; esac
+        [ -S "$s" ] || continue
+        sock="${s##*/}"
+        break
+      done
+      [ -n "$sock" ] && break
+      sleep 0.1
+    done
+    if [ -z "$sock" ]; then
+      echo "headless.sh: sway did not create a Wayland socket" >&2
+      cat "$runtime/sway.log" >&2 || true
+      exit 1
+    fi
+    wait_for_socket "$sock"
+    export WAYLAND_DISPLAY="$sock"
+    for s in "$runtime"/sway-ipc.*.sock; do
+      [ -S "$s" ] && export SWAYSOCK="$s" && break
+    done
+    ;;
+  weston)
+    # Negative case only: no zwlr_layer_shell_v1, no wl_seat.
+    weston --backend=headless --socket="qgreet-test-$$" \
+      --width="$width" --height="$height" --no-config \
+      > "$runtime/weston.log" 2>&1 &
+    cpid=$!
+    wait_for_socket "qgreet-test-$$"
+    export WAYLAND_DISPLAY="qgreet-test-$$"
+    ;;
+  *)
+    echo "headless.sh: unknown compositor '$compositor' (sway|weston)" >&2
+    exit 2
+    ;;
+esac
+
 if [ -n "$shot" ]; then
   mkdir -p "$(dirname "$shot")"
   ( sleep "$after"; grim "$shot" ) &
 fi
+
 "$@"

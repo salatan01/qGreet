@@ -262,10 +262,24 @@ If a target is missed, the milestone is not done: record the measurement in `doc
   sniffing); fuzz-style proptests for config and history parsing (must never panic).
 - Supervisor integration tests with `qgreet-fake-render` (restart, backoff, crash loop,
   hang, exit-code semantics, hot reload, dry-run volume).
-- Renderer tests under headless weston + llvmpipe via `scripts/headless.sh` and `grim`:
-  gradient screenshot, video frames advance, loop counts exact, blur removes the checkerboard
-  inside the card region (variance test), Enter exits 0, swipe exits 0, partial swipe springs
-  back, cursor hidden (`set_cursor` with null surface seen via `WAYLAND_DEBUG=1`).
+- Renderer tests use, in this order of preference (decided M0, `docs/DECISIONS.md`):
+  1. **Nested niri** (`scripts/niri-nested.sh`): a private niri instance as a window inside
+     the current session, software GL, private runtime/config/state dirs. This is the same
+     compositor as the real login, so it is the primary rig for layer-shell, overlay
+     stacking, exclusive keyboard and cursor tests. Screenshots: `niri msg action
+     screenshot-screen` (niri does not implement wlr-screencopy; `grim` also works). Input:
+     `wtype` (niri exports `zwp_virtual_keyboard_manager_v1`) and `wlrctl` (exports
+     `zwlr_virtual_pointer_manager_v1`). Its output size is the size of the parent window
+     (no fixed 1280x720), so tests read the real output size instead of assuming one.
+  2. **weston headless** (`scripts/headless.sh --compositor weston`): `--windowed` smoke runs
+     only, and the negative case — it has no `zwlr_layer_shell_v1` and no `wl_seat`, which is
+     exactly the "no layer-shell -> exit 10" input.
+  3. **sway headless** (`scripts/headless.sh`, the default there): CI/sandbox fallback when
+     there is no display to nest into. It has layer-shell and a seat, but is not niri.
+  Assertions: gradient screenshot, video frames advance, loop counts exact, blur removes the
+  checkerboard inside the card region (variance test), Enter exits 0, swipe exits 0, partial
+  swipe springs back, cursor hidden (`set_cursor` with null surface seen via
+  `WAYLAND_DEBUG=1`, plus a screenshot with the pointer moved over the overlay).
 - Fault injection: `QGREET_FAULT=crash-after:3s|hang|segv|bad-hello` read by the renderer.
   Only compiled in with `--features fault-injection`, never in the packaged build.
 - Cannot be verified in the sandbox (needs the owner's machine, M7): real GPU smoothness,

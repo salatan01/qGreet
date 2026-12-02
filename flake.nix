@@ -55,13 +55,15 @@
               # cargo tooling
               just cargo-nextest cargo-deny cargo-audit cargo-watch cargo-expand cargo-flamegraph
               # headless testing: compositor, screenshots, media, audio control
-              weston grim wayland-utils wev
+              # weston = negative case (no layer-shell, no seat); sway = CI fallback
+              # wtype / wlrctl = input injection for the nested-niri tests (M3/M5)
+              weston sway wtype wlrctl grim wayland-utils wev
               ffmpeg mpv imagemagick
               pipewire wireplumber            # wpctl for the volume path
               # the real compositor, for nested/manual runs (never as the dev machine's session)
               niri
               # debugging / profiling
-              gdb valgrind strace ltrace linuxPackages.perf
+              gdb valgrind strace ltrace perf
               # misc
               jq shellcheck nixpkgs-fmt nil systemd
             ];
@@ -73,7 +75,7 @@
             shellHook = ''
               echo "qgreet-rs devShell: $(rustc --version)"
               echo "  just check   fmt + clippy + nextest (the gate)"
-              echo "  just shot    windowed render in headless weston -> shots/"
+              echo "  just shot    windowed render in nested niri -> shots/"
               echo "  Dev safety: QGREET_DRY_VOLUME=1 (see .envrc). 'just panic' kills a stuck overlay."
             '';
           };

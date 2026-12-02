@@ -42,17 +42,32 @@ library.
 
 Deliverable: the workspace, flake, `.envrc`, `.gitignore`, configs, scripts, docs.
 Acceptance:
-- [ ] [S] `nix develop` (or `direnv allow`) enters the shell; `rustc --version` works
-- [ ] [S] `just check` passes on the stubs
-- [ ] [S] `nix flake check --no-build` passes; fix any attribute errors in `flake.nix` /
+- [x] [S] `nix develop` (or `direnv allow`) enters the shell; `rustc --version` works
+      (`rustc 1.100.1 (20ddd0171 2026-11-25)`, shell hook printed)
+- [x] [S] `just check` passes on the stubs (exit 0: fmt-check, `cargo clippy -D warnings`,
+      nextest; the stubs have no tests yet, so `test` uses `--no-tests=pass` for M0 only —
+      see `docs/DECISIONS.md`)
+- [x] [S] `nix flake check --no-build` passes; fix any attribute errors in `flake.nix` /
       `nix/*.nix` (they were only syntax-parsed by the author, never evaluated)
-- [ ] [S] `just deny` and `just audit` run; adjust `deny.toml` keys if the installed
-      cargo-deny rejects them
-- [ ] [S] `scripts/fixtures.sh` produces `fixtures/videos/*.mp4`
-- [ ] [S] `scripts/headless.sh -- weston-info` (or `wayland-info`) prints a headless
+      (`all checks passed!`, also with `--all-systems`; fixed the `linuxPackages.perf`
+      evaluation warning)
+- [x] [S] `just deny` and `just audit` run; adjust `deny.toml` keys if the installed
+      cargo-deny rejects them (`cargo-deny 0.22.2`: `advisories ok, bans ok, licenses ok,
+      sources ok`; `cargo audit`: 0 vulnerabilities; changes recorded in `docs/DECISIONS.md`)
+- [x] [S] `scripts/fixtures.sh` produces `fixtures/videos/*.mp4`
+      (`a_testsrc`, `b_bars`, `c_gradient`, `d_checker` 3.000 s each; `zz_corrupt.mp4`,
+      `zz_empty.mkv`)
+- [x] [S] `scripts/headless.sh -- weston-info` (or `wayland-info`) prints a headless
       compositor's globals, proving the test rig works. Record which globals weston
       exposes; if `zwlr_layer_shell_v1` is missing, use `sway`/`labwc` headless or `cage`
       for the layer-shell tests and update `scripts/headless.sh` and `docs/ARCHITECTURE.md` section 9
+      (weston headless exposes 23 globals and **no** `zwlr_layer_shell_v1` *and no `wl_seat`*;
+      so per the owner's direction the primary rig is now **nested niri**
+      (`scripts/niri-nested.sh`: `zwlr_layer_shell_v1` v5, `wl_seat` with pointer/keyboard/
+      touch, `zwp_virtual_keyboard_manager_v1`, `zwlr_virtual_pointer_manager_v1` v2),
+      weston headless stays for `--windowed` runs and as the negative case, sway headless is
+      the CI fallback; evidence: `shots/m0-niri-inject.png`, `shots/m0-niri-pointer.png`,
+      `shots/m0-mpv-sway.png`, `docs/ARCHITECTURE.md` section 9, PLAN risk 2)
 
 ## M1 - Core logic (`qgreet-proto`, `qgreet-core`)
 
@@ -209,9 +224,12 @@ keys changed; no `TODO`/`todo!()` left in shipped paths; evidence for each ticke
 
 1. **mpv render API + shared GL contexts across outputs.** Prototype early in M4 with two
    outputs; fall back to one mpv handle per output (audio on primary) if needed.
-2. **Headless compositor may lack `wlr-layer-shell`.** Weston does not implement it; if the
-   M0 check confirms that, use sway or labwc in headless mode for layer-shell tests (add to
-   `flake.nix`) and keep `--windowed` runs on weston.
+2. **Headless compositor may lack `wlr-layer-shell`.** Confirmed in M0: weston headless
+   exposes neither `zwlr_layer_shell_v1` nor `wl_seat`. Therefore layer-shell, overlay,
+   exclusive-keyboard and cursor tests run in **nested niri**
+   (`scripts/niri-nested.sh`, the real compositor, as a window on the owner's session);
+   weston headless is kept for `--windowed` smoke runs and as the negative "no layer-shell"
+   case; sway headless (`scripts/headless.sh`) is the CI/sandbox fallback.
 3. **Niri overlay + exclusive keyboard behaviour** differs from other compositors; only the
    owner's machine can confirm (M7).
 4. **PipeWire not ready at session start**; volume retry window of 60 s exists for this.
