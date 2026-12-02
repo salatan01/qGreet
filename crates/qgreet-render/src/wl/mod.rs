@@ -443,6 +443,12 @@ impl Client {
                     break;
                 }
             }
+            // The outbox is flushed every loop iteration (`ipc.rs` contract): a
+            // full socket buffer can leave bytes queued, and they must not wait
+            // for the next `send`.
+            if let Some(ipc) = state.ipc.as_mut() {
+                ipc.tick();
+            }
             if let Some(exit) = state.exit.take() {
                 code = exit.code();
                 break;

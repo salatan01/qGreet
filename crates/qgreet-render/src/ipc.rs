@@ -83,6 +83,12 @@ impl Ipc {
         }
     }
 
+    /// Per-iteration housekeeping: retry whatever a full socket buffer left in
+    /// the outbox, without waiting for the next `send`.
+    pub fn tick(&mut self) {
+        self.flush();
+    }
+
     /// Flush with a bounded wait. Used on the unlock exit path: the supervisor
     /// treats a close without `unlocked` as a crash, so the line must leave the
     /// buffer before the process exits.
@@ -185,6 +191,28 @@ mod tests {
         drop(supervisor);
         assert!(ipc.read_messages().is_empty());
         assert!(ipc.is_closed());
+    }
+
+    #[test]
+    fn tick_drains_an_outbox_left_behind_by_a_full_buffer() {
+        let (mut ipc, mut supervisor) = pair();
+        // Fill the kernel send buffer until a send stops at WouldBlock.
+        let mut sent = 0u32;
+        while ipc.outbox.is_empty() && sent < 1_000_000 {
+            ipc.send(&RendererMsg::Heartbeat);
+            sent += 1;
+        }
+        assert!(!ipc.outbox.is_empty(), "the send buffer never filled");
+
+        // Free the socket, then let the per-iteration tick retry the queued
+        // bytes: nothing new is sent in between.
+        let mut drained = Vec::new();
+        drain(&mut supervisor, &mut drained);
+        ipc.tick();
+        assert!(
+            ipc.outbox.is_empty(),
+            "tick must flush bytes left by a previous WouldBlock"
+        );
     }
 
     #[test]
