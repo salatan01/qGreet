@@ -7,6 +7,8 @@
 //! no EGL, protocol mismatch) exits with `EXIT_NO_RETRY`.
 
 use std::ffi::c_void;
+use std::io;
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
@@ -376,7 +378,17 @@ impl Client {
 
         // The IPC read side is registered as a level-triggered source; the
         // buffer lives in `state.ipc` so the callback just drains it.
-        if let Some(reader) = state.ipc.as_ref().and_then(|ipc| ipc.reader_clone().ok()) {
+        let reader = match ipc_reader(state.ipc.as_ref(), Ipc::reader_clone) {
+            Ok(reader) => reader,
+            Err(exit) => {
+                tracing::error!(
+                    ?exit,
+                    "cannot duplicate the IPC read side; exiting so the supervisor restarts us"
+                );
+                return exit.code();
+            }
+        };
+        if let Some(reader) = reader {
             let source = calloop::generic::Generic::new(
                 reader,
                 calloop::Interest::READ,
@@ -711,6 +723,22 @@ impl State {
         if let Some(ipc) = self.ipc.as_mut() {
             ipc.send(&RendererMsg::FirstFrame);
         }
+    }
+}
+
+/// Duplicate the IPC read side for the calloop source. A failure here is fatal:
+/// without the source the renderer would ignore `quit` forever, so it exits
+/// with a crash code the supervisor restarts instead of running deaf.
+fn ipc_reader(
+    ipc: Option<&Ipc>,
+    clone: impl FnOnce(&Ipc) -> io::Result<UnixStream>,
+) -> Result<Option<UnixStream>, Exit> {
+    match ipc {
+        None => Ok(None),
+        Some(ipc) => clone(ipc).map(Some).map_err(|error| {
+            tracing::error!(%error, "cannot duplicate the IPC read side");
+            Exit::RenderFailed
+        }),
     }
 }
 
@@ -1071,9 +1099,13 @@ delegate_dispatch2!(State);
 
 #[cfg(test)]
 mod tests {
-    use super::{Exit, batch_exit, capability_counts, first_exit};
+    use super::{Exit, batch_exit, capability_counts, first_exit, ipc_reader};
+    use crate::ipc::Ipc;
     use qgreet_proto::{PROTOCOL_VERSION, SupervisorMsg, exit};
     use smithay_client_toolkit::seat::Capability;
+    use std::io;
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
 
     #[test]
     fn a_quit_that_ends_the_batch_wins_over_the_eof() {
@@ -1128,6 +1160,28 @@ mod tests {
         assert_eq!(Exit::RenderFailed.code(), 70);
         assert_ne!(Exit::RenderFailed.code(), exit::CLEAN);
         assert_ne!(Exit::RenderFailed.code(), exit::NO_RETRY);
+    }
+
+    #[test]
+    fn a_failed_reader_clone_is_fatal_not_silently_deaf() {
+        // `try_clone` failing used to drop the IPC source: the renderer then
+        // ignored `quit` and every config forever. It must exit non-zero so the
+        // supervisor restarts it (or fails open) instead.
+        let failure = || io::Error::from(io::ErrorKind::BrokenPipe);
+        assert!(matches!(ipc_reader(None, |_| Err(failure())), Ok(None)));
+
+        let (stream, _peer) = UnixStream::pair().expect("socketpair");
+        let ipc = Ipc::from_fd(stream.into_raw_fd()).expect("ipc");
+        assert!(matches!(
+            ipc_reader(Some(&ipc), |_| Err(failure())),
+            Err(Exit::RenderFailed)
+        ));
+        assert_eq!(Exit::RenderFailed.code(), 70);
+        // The healthy path still hands back a readable duplicate.
+        assert!(matches!(
+            ipc_reader(Some(&ipc), Ipc::reader_clone),
+            Ok(Some(_))
+        ));
     }
 
     #[test]
