@@ -89,6 +89,9 @@ pub(crate) struct Card {
     /// Set when the clock run was re-shaped, read once by the frame stats so a
     /// redraw can be attributed to the minute change.
     clock_rasterised: bool,
+    /// How many text textures were uploaded since startup (cumulative); the
+    /// frame stats use it to prove a steady frame uploads nothing.
+    uploads: u64,
 }
 
 impl std::fmt::Debug for Card {
@@ -119,6 +122,7 @@ impl Card {
             blur: true,
             rasterisations: 0,
             clock_rasterised: false,
+            uploads: 0,
         }
     }
 
@@ -142,6 +146,11 @@ impl Card {
         std::mem::take(&mut self.clock_rasterised)
     }
 
+    /// Cumulative count of text textures uploaded since startup.
+    pub(crate) fn uploads(&self) -> u64 {
+        self.uploads
+    }
+
     /// Build the whole card for one output, in device pixels.
     ///
     /// `size_px` is the surface buffer size and `scale` the output scale
@@ -154,6 +163,7 @@ impl Card {
         scale: f32,
         visual: crate::ui::animation::Visual,
         now: DateTime<Local>,
+        bob_time: f64,
     ) -> Scene {
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
@@ -163,7 +173,7 @@ impl Card {
         let layout = Layout::new(size_px.0 as f32 / scale, size_px.1 as f32 / scale);
         let mut scene = Scene::default();
         self.add_glass(&mut scene, &layout, scale);
-        self.add_text(&mut scene, gl, &layout, scale, now);
+        self.add_text(&mut scene, gl, &layout, scale, now, bob_time);
         scene.apply_visual(visual, layout.card, scale);
         for texture in self.pending_delete.drain(..) {
             gl.delete_texture(texture);
@@ -230,6 +240,7 @@ impl Card {
         layout: &Layout,
         scale: f32,
         now: DateTime<Local>,
+        bob_time: f64,
     ) {
         let card = layout.card;
         let pad = layout.padding * scale;
@@ -295,7 +306,7 @@ impl Card {
         let chevron_size = layout.chevron_size * scale;
         let chevron_bottom = hint_top + hint_height + pad * 0.18;
         // The chevron drifts up and down; the rest of the card stays put.
-        let phase = now.timestamp_subsec_millis() as f32 / 1000.0;
+        let phase = (bob_time.fract().abs() as f32).clamp(0.0, 1.0);
         let bob = (phase * std::f32::consts::TAU * theme::CHEVRON_BOB_HZ).sin()
             * theme::CHEVRON_BOB
             * scale;
@@ -388,7 +399,10 @@ impl Card {
         let run = self.cache.get_mut(&key)?;
         if run.texture.is_none() {
             match gl.upload_alpha(run.raster.width, run.raster.height, &run.raster.data) {
-                Ok(texture) => run.texture = Some(texture),
+                Ok(texture) => {
+                    run.texture = Some(texture);
+                    self.uploads = self.uploads.saturating_add(1);
+                }
                 Err(error) => {
                     tracing::warn!(%error, ?role, "cannot upload a text run; skipping it");
                     return None;

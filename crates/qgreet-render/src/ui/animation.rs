@@ -55,6 +55,8 @@ enum Phase {
     Spring {
         start: f64,
         from: f32,
+        /// Upward velocity at release, surface pixels per second.
+        velocity: f32,
     },
     Unlocking {
         start: f64,
@@ -172,6 +174,7 @@ impl Animate {
             self.phase = Phase::Spring {
                 start: now,
                 from: offset,
+                velocity,
             };
             Release::Spring
         }
@@ -180,12 +183,16 @@ impl Animate {
     /// Start the spring-back from the current drag offset (pointer left the
     /// output, touch cancelled). Never unlocks, whatever the velocity was.
     pub(crate) fn spring(&mut self, now: f64) {
-        let Phase::Dragging { offset, .. } = self.phase else {
+        let Phase::Dragging {
+            offset, velocity, ..
+        } = self.phase
+        else {
             return;
         };
         self.phase = Phase::Spring {
             start: now,
             from: offset,
+            velocity,
         };
     }
 
@@ -235,11 +242,14 @@ impl Animate {
                 }
             }
             Phase::Dragging { offset, .. } => drag_visual(offset, self.threshold),
-            Phase::Spring { start, from } => {
-                let progress = ((now - start) / theme::SPRING_SECONDS).clamp(0.0, 1.0);
-                let damped = (-6.0 * progress).exp() * (12.0 * progress).cos();
+            Phase::Spring {
+                start,
+                from,
+                velocity,
+            } => {
+                let x = spring_offset(from, velocity, (now - start).max(0.0));
                 Visual {
-                    offset: from * damped as f32,
+                    offset: x,
                     opacity: 1.0,
                     scale: 1.0,
                 }
@@ -289,6 +299,22 @@ fn drag_visual(offset: f32, threshold: f32) -> Visual {
         offset,
         opacity: 1.0 - theme::DRAG_FADE * progress,
         scale: 1.0 - theme::DRAG_SCALE * progress,
+    }
+}
+
+/// Critically damped spring displacement `t` seconds after release:
+/// `x(t) = (x0 + (v0 + w x0) t) e^(-w t)` with `w = theme::SPRING_OMEGA`.
+/// Analytic, so it is exactly the same at a given frame timestamp whatever the
+/// tick pattern; no oscillation and no overshoot of rest for an upward release.
+fn spring_offset(from: f32, velocity: f32, t: f64) -> f32 {
+    let x0 = f64::from(from);
+    let v0 = f64::from(velocity);
+    let w = theme::SPRING_OMEGA;
+    let x = (x0 + (v0 + w * x0) * t) * (-w * t).exp();
+    if x.is_finite() {
+        x.max(0.0) as f32
+    } else {
+        0.0
     }
 }
 
@@ -449,5 +475,41 @@ mod tests {
         done.update(1.0 + theme::UNLOCK_SECONDS);
         done.drag_from(500.0, 2.0, 200.0);
         assert!(!done.is_dragging());
+    }
+
+    #[test]
+    fn the_spring_is_critically_damped_and_never_crosses_rest() {
+        let x0 = 130.0;
+        // An upward release carries the card up, then the spring returns it to
+        // rest; critically damped means it never crosses zero and never
+        // rebounds once it is coming back down.
+        let mut t = 0.0;
+        let mut came_down = false;
+        let mut last = spring_offset(x0, 400.0, 0.0);
+        while t <= theme::SPRING_SECONDS {
+            let x = spring_offset(x0, 400.0, t);
+            assert!(x >= 0.0, "the spring must not cross rest at t={t}");
+            if x < last {
+                came_down = true;
+            } else if came_down {
+                panic!("the spring rebounded while returning to rest at t={t}");
+            }
+            last = x;
+            t += 1.0 / 120.0;
+        }
+        assert!(came_down, "the spring must return towards rest");
+        assert!(spring_offset(x0, 400.0, theme::SPRING_SECONDS) < 1.0);
+        // The analytic solution depends only on the timestamp: the same
+        // timestamp gives exactly the same position whatever the tick pattern.
+        assert_eq!(spring_offset(x0, 400.0, 0.2), spring_offset(x0, 400.0, 0.2));
+    }
+
+    #[test]
+    fn releasing_below_the_threshold_springs_back_from_the_release_offset() {
+        let mut animation = entered();
+        animation.drag_from(500.0, 1.0, 200.0);
+        animation.drag_to(370.0, 1.5);
+        assert_eq!(animation.release(1.5, 1.5), Release::Spring);
+        assert!((animation.visual(1.5).offset - 130.0).abs() < 0.01);
     }
 }

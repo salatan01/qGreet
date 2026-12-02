@@ -158,6 +158,10 @@ pub(crate) struct Video {
     capture_dest: Option<PathBuf>,
     capture: Option<Capture>,
     service_tick: u64,
+    /// Monotonic count of frames mpv actually rendered, used to decide when the
+    /// blurred card must be recomputed. Never reset, so a new video cannot
+    /// collide with a cached blur from the previous one.
+    frame_count: u64,
     audio: Audio,
     audio_allowed: bool,
     dry_volume: bool,
@@ -213,6 +217,10 @@ impl Video {
             init.set_option("vo", "libmpv")?;
             init.set_option("gpu-api", "opengl")?;
             init.set_option("hwdec", "auto-safe")?;
+            // libmpv otherwise blocks inside `render` until the frame's display
+            // time, which double-throttles the UI to the video rate. The frame
+            // callbacks are the only clock here; audio is never synced.
+            init.set_option("video-timing-offset", 0.0)?;
             init.set_option("audio-display", false)?;
             init.set_option("ao", "null")?;
             init.set_option("mute", true)?;
@@ -267,6 +275,7 @@ impl Video {
             capture_dest: None,
             capture: None,
             service_tick: 0,
+            frame_count: 0,
             audio: Audio::new(),
             audio_allowed: false,
             dry_volume: std::env::var_os("QGREET_DRY_VOLUME").is_some(),
@@ -284,6 +293,11 @@ impl Video {
 
     pub(crate) fn serial(&self) -> u64 {
         self.serial
+    }
+
+    /// How many frames mpv has rendered since startup (monotonic).
+    pub(crate) fn frame_count(&self) -> u64 {
+        self.frame_count
     }
 
     /// The cover-fit texture for the panes, once a frame exists.
@@ -411,7 +425,12 @@ impl Video {
         tracing::trace!(messages = service.messages.len(), "mpv events drained");
 
         match self.render_frame(gl, now) {
-            Ok(drew) => service.drew_frame = drew,
+            Ok(drew) => {
+                service.drew_frame = drew;
+                if drew {
+                    self.frame_count = self.frame_count.saturating_add(1);
+                }
+            }
             Err(error) => {
                 tracing::error!(%error, "mpv render failed; falling back to the gradient");
                 service.messages.push(VideoMsg::Failed(

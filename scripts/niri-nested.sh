@@ -6,7 +6,11 @@
 #
 #   scripts/niri-nested.sh -- cargo run -p qgreet-render -- --windowed
 #   scripts/niri-nested.sh --shot shots/t4.png --after 4 -- cargo run -p qgreet-render
+#   scripts/niri-nested.sh --gpu --scale 1.25 -- cargo run -p qgreet-render -- --windowed
 #
+# `--gpu` leaves the parent GPU in use instead of forcing llvmpipe (frame-pacing
+# evidence); `--scale` sets the nested output's scale (default: niri's own).
+# The dev window is given the full output width by the generated config.
 # What it does NOT touch: the real niri session/config (it starts niri with its own
 # private XDG_RUNTIME_DIR, config, state and cache, and exports its own NIRI_SOCKET),
 # and it never writes below ~/.local/state/niri or ~/.config/niri.
@@ -24,14 +28,18 @@ set -euo pipefail
 shot=""
 after=3
 size=""
+scale=""
+gpu=0
 
-usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --shot) shot="$2"; shift 2 ;;
     --after) after="$2"; shift 2 ;;
     --size) size="$2"; shift 2 ;;   # accepted for CLI parity; ignored (see header)
+    --scale) scale="$2"; shift 2 ;; # niri output scale for the nested output
+    --gpu) gpu=1; shift ;;          # do not force llvmpipe (measure the real GPU)
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
     *) break ;;
@@ -72,10 +80,20 @@ export XDG_STATE_HOME="$runtime/home/state"
 export XDG_CACHE_HOME="$runtime/home/cache"
 export XDG_CONFIG_HOME="$runtime/home/config"
 export MESA_SHADER_CACHE_DIR="$runtime/mesa-cache"
-export LIBGL_ALWAYS_SOFTWARE=1
+if [ "$gpu" -eq 0 ]; then
+  export LIBGL_ALWAYS_SOFTWARE=1
+else
+  unset LIBGL_ALWAYS_SOFTWARE
+fi
 export WAYLAND_DISPLAY="$parent_display"
 
 screenshot_path="$runtime/shots/shot.png"
+scale_config=""
+if [ -n "$scale" ]; then
+  scale_config="output \"winit\" {
+    scale $scale
+}"
+fi
 cat > "$runtime/config.kdl" <<EOF
 input {
     keyboard {
@@ -90,11 +108,16 @@ layout {
     border {
         off
     }
+    default-column-width {
+        proportion 1.0
+    }
 }
 
 hotkey-overlay {
     skip-at-startup
 }
+
+$scale_config
 
 screenshot-path "$screenshot_path"
 EOF

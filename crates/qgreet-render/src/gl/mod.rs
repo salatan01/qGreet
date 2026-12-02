@@ -12,7 +12,9 @@ use glutin::config::{Config, ConfigTemplateBuilder};
 use glutin::context::{ContextApi, ContextAttributesBuilder, NotCurrentContext, Version};
 use glutin::display::{Display, DisplayApiPreference, GlDisplay};
 use glutin::prelude::{GlSurface, NotCurrentGlContext, PossiblyCurrentGlContext};
-use glutin::surface::{Surface as GlutinSurface, SurfaceAttributesBuilder, WindowSurface};
+use glutin::surface::{
+    Surface as GlutinSurface, SurfaceAttributesBuilder, SwapInterval, WindowSurface,
+};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
@@ -121,6 +123,15 @@ impl Gl {
         let share_gl = unsafe {
             glow::Context::from_loader_function_cstr(|name| display.get_proc_address(name))
         };
+        // SAFETY: the share context is current; both are read-only queries.
+        let (vendor, renderer, version) = unsafe {
+            (
+                share_gl.get_parameter_string(glow::VENDOR),
+                share_gl.get_parameter_string(glow::RENDERER),
+                share_gl.get_parameter_string(glow::VERSION),
+            )
+        };
+        tracing::info!(%vendor, %renderer, %version, "OpenGL context");
         let share = current.make_not_current()?;
 
         Ok(Self {
@@ -186,6 +197,12 @@ impl Gl {
         // Share the group with the surfaceless context created in `new`.
         let (not_current, api) = create_context(self.display, &self.config, self.share.as_ref())?;
         let current = not_current.make_current(&surface)?;
+        // Pace purely on `wl_surface.frame` callbacks: a non-zero swap interval
+        // would throttle a second time and make a 60 Hz callback look like
+        // 30 Hz. A failure only risks tearing, so it is logged, never fatal.
+        if let Err(error) = surface.set_swap_interval(&current, SwapInterval::DontWait) {
+            tracing::warn!(%error, "cannot disable the EGL swap interval; pacing may stutter");
+        }
         // SAFETY: a context is current on this thread, so loading entry points
         // and creating objects is valid; the resources are owned by `SurfaceGl`.
         let gl = unsafe {
@@ -236,6 +253,8 @@ impl Gl {
             glass_uniforms,
             blur_uniforms,
             glass: None,
+            blur_key: None,
+            blur_counts: BlurCounts::default(),
             glass_failed: false,
             error_countdown: 0,
             width,
@@ -1489,6 +1508,29 @@ struct GlassTargets {
     levels: Vec<GlassLevel>,
 }
 
+/// What the cached blur was computed from: a new video frame, a moved/resized
+/// card region or a resized output invalidates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlurKey {
+    video_frame: u64,
+    region: [i32; 4],
+    output: [u32; 2],
+}
+
+/// Cumulative counters the frame stats read: how often the blur chain was
+/// recomputed rather than reused.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BlurCounts {
+    pub computes: u64,
+    pub reuses: u64,
+}
+
+/// Whether the cached blur may be reused for a new frame: only when the video
+/// frame, card region and output size are all unchanged.
+fn blur_reusable(previous: Option<BlurKey>, next: BlurKey) -> bool {
+    previous == Some(next)
+}
+
 /// One EGL surface + context for one output (or the dev window).
 pub(crate) struct SurfaceGl {
     surface: GlutinSurface<WindowSurface>,
@@ -1513,6 +1555,13 @@ pub(crate) struct SurfaceGl {
     /// The per-output down/up chain; allocated on the first blurred frame and
     /// rebuilt if the card size changes.
     glass: Option<GlassTargets>,
+    /// What the blur in `glass` was computed from. While the key is unchanged
+    /// (same video frame, same card region and output) the down/up chain is
+    /// skipped and only the composite is drawn.
+    blur_key: Option<BlurKey>,
+    /// How many frames recomputed the blur chain vs reused it (evidence for the
+    /// frame stats).
+    blur_counts: BlurCounts,
     /// A failed allocation is logged once and the tint fallback is used from
     /// then on: a blur problem must never take the greeter down.
     glass_failed: bool,
@@ -1531,6 +1580,10 @@ pub(crate) struct Frame {
     pub video_alpha: f32,
     /// Gradient drawn over the video (the 350 ms dip on a video change).
     pub dip_alpha: f32,
+    /// Monotonic count of video frames rendered so far; the glass blur is only
+    /// recomputed when this changes (or the card moved), otherwise the previous
+    /// blur is reused.
+    pub video_frame: u64,
 }
 
 impl Frame {
@@ -1558,6 +1611,11 @@ impl std::fmt::Debug for SurfaceGl {
 }
 
 impl SurfaceGl {
+    /// Blur computes and reuses so far (cumulative).
+    pub(crate) fn blur_counts(&self) -> BlurCounts {
+        self.blur_counts
+    }
+
     /// Resize the EGL window; the compositor sends the authoritative size.
     pub(crate) fn resize(&mut self, width: u32, height: u32) -> Result<(), GlError> {
         let (width, height) = nonzero_size(width, height)?;
@@ -1619,10 +1677,13 @@ impl SurfaceGl {
                     self.draw_shape(shadow, viewport);
                 }
                 if let Some(glass) = &scene.glass {
-                    let blurred = frame
-                        .video
-                        .filter(|_| frame.video_alpha > 0.0)
-                        .is_some_and(|video| self.draw_glass(glass, video, output_aspect));
+                    let blurred =
+                        frame
+                            .video
+                            .filter(|_| frame.video_alpha > 0.0)
+                            .is_some_and(|video| {
+                                self.draw_glass(glass, video, output_aspect, frame.video_frame)
+                            });
                     if !blurred {
                         self.draw_shape(&glass.fallback(), viewport);
                     }
@@ -1727,6 +1788,7 @@ impl SurfaceGl {
         glass: &GlassDraw,
         video: TextureRef,
         output_aspect: f32,
+        video_frame: u64,
     ) -> bool {
         let level_width = (glass.quad.quad[0].round() as u32).max(1);
         let level_height = (glass.quad.quad[1].round() as u32).max(1);
@@ -1747,6 +1809,16 @@ impl SurfaceGl {
             glass.quad.quad[0] * 2.0,
             glass.quad.quad[1] * 2.0,
         ];
+        let key = BlurKey {
+            video_frame,
+            region: [
+                region[0].round().max(0.0) as i32,
+                region[1].round().max(0.0) as i32,
+                region[2].round().max(1.0) as i32,
+                region[3].round().max(1.0) as i32,
+            ],
+            output: [self.width.get(), self.height.get()],
+        };
         let uv = crate::video::cover_uv(video.aspect, output_aspect);
         // Map the target's [0,1] UV to the video UV behind the card region.
         let source = [
@@ -1760,80 +1832,89 @@ impl SurfaceGl {
         unsafe {
             self.gl.disable(glow::BLEND);
 
-            // Copy the region into level 0 at half resolution.
             let Some(first) = targets.levels.first() else {
                 return false;
             };
             let (first_fbo, first_width, first_height) = (first.fbo, first.width, first.height);
-            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(first_fbo));
-            self.gl
-                .viewport(0, 0, first_width as i32, first_height as i32);
-            self.gl.use_program(Some(self.texture_program));
-            self.gl.active_texture(glow::TEXTURE0);
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(video.texture));
-            self.gl.uniform_1_i32(self.texture_tex.as_ref(), 0);
-            self.gl.uniform_4_f32(
-                self.texture_uv.as_ref(),
-                source[0],
-                source[1],
-                source[2],
-                source[3],
-            );
-            self.gl.uniform_1_f32(self.texture_alpha.as_ref(), 1.0);
-            self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
-            // Down: each level is the filtered previous one at half size.
-            self.gl.use_program(Some(self.blur_program));
-            self.gl.active_texture(glow::TEXTURE0);
-            for index in 1..targets.levels.len() {
-                let (Some(previous), Some(target)) = (
-                    targets.levels.get(index.saturating_sub(1)),
-                    targets.levels.get(index),
-                ) else {
-                    continue;
-                };
+            // Reuse the previous blur when no video frame arrived and the card
+            // did not move: the down/up chain is the expensive part, and the
+            // composite below is all a static frame needs.
+            if !blur_reusable(self.blur_key, key) {
+                self.blur_counts.computes = self.blur_counts.computes.saturating_add(1);
+                // Copy the region into level 0 at half resolution.
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(first_fbo));
                 self.gl
-                    .bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
-                self.gl
-                    .viewport(0, 0, target.width as i32, target.height as i32);
-                self.gl
-                    .bind_texture(glow::TEXTURE_2D, Some(previous.texture));
-                self.gl
-                    .uniform_1_i32(self.blur_uniforms.texture.as_ref(), 0);
-                self.gl.uniform_2_f32(
-                    self.blur_uniforms.texel.as_ref(),
-                    1.0 / previous.width as f32,
-                    1.0 / previous.height as f32,
+                    .viewport(0, 0, first_width as i32, first_height as i32);
+                self.gl.use_program(Some(self.texture_program));
+                self.gl.active_texture(glow::TEXTURE0);
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(video.texture));
+                self.gl.uniform_1_i32(self.texture_tex.as_ref(), 0);
+                self.gl.uniform_4_f32(
+                    self.texture_uv.as_ref(),
+                    source[0],
+                    source[1],
+                    source[2],
+                    source[3],
                 );
+                self.gl.uniform_1_f32(self.texture_alpha.as_ref(), 1.0);
                 self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            }
 
-            // Up: add each smaller level back onto the next larger one.
-            self.gl.enable(glow::BLEND);
-            self.gl.blend_func(glow::ONE, glow::ONE);
-            for index in (0..targets.levels.len().saturating_sub(1)).rev() {
-                let (Some(source), Some(target)) = (
-                    targets.levels.get(index.saturating_add(1)),
-                    targets.levels.get(index),
-                ) else {
-                    continue;
-                };
+                // Down: each level is the filtered previous one at half size.
+                self.gl.use_program(Some(self.blur_program));
+                self.gl.active_texture(glow::TEXTURE0);
+                for index in 1..targets.levels.len() {
+                    let (Some(previous), Some(target)) = (
+                        targets.levels.get(index.saturating_sub(1)),
+                        targets.levels.get(index),
+                    ) else {
+                        continue;
+                    };
+                    self.gl
+                        .bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
+                    self.gl
+                        .viewport(0, 0, target.width as i32, target.height as i32);
+                    self.gl
+                        .bind_texture(glow::TEXTURE_2D, Some(previous.texture));
+                    self.gl
+                        .uniform_1_i32(self.blur_uniforms.texture.as_ref(), 0);
+                    self.gl.uniform_2_f32(
+                        self.blur_uniforms.texel.as_ref(),
+                        1.0 / previous.width as f32,
+                        1.0 / previous.height as f32,
+                    );
+                    self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                }
+
+                // Up: add each smaller level back onto the next larger one.
+                self.gl.enable(glow::BLEND);
+                self.gl.blend_func(glow::ONE, glow::ONE);
+                for index in (0..targets.levels.len().saturating_sub(1)).rev() {
+                    let (Some(source), Some(target)) = (
+                        targets.levels.get(index.saturating_add(1)),
+                        targets.levels.get(index),
+                    ) else {
+                        continue;
+                    };
+                    self.gl
+                        .bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
+                    self.gl
+                        .viewport(0, 0, target.width as i32, target.height as i32);
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(source.texture));
+                    self.gl
+                        .uniform_1_i32(self.blur_uniforms.texture.as_ref(), 0);
+                    self.gl.uniform_2_f32(
+                        self.blur_uniforms.texel.as_ref(),
+                        1.0 / source.width as f32,
+                        1.0 / source.height as f32,
+                    );
+                    self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                }
                 self.gl
-                    .bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
-                self.gl
-                    .viewport(0, 0, target.width as i32, target.height as i32);
-                self.gl.bind_texture(glow::TEXTURE_2D, Some(source.texture));
-                self.gl
-                    .uniform_1_i32(self.blur_uniforms.texture.as_ref(), 0);
-                self.gl.uniform_2_f32(
-                    self.blur_uniforms.texel.as_ref(),
-                    1.0 / source.width as f32,
-                    1.0 / source.height as f32,
-                );
-                self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                    .blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            } else {
+                self.blur_counts.reuses = self.blur_counts.reuses.saturating_add(1);
             }
-            self.gl
-                .blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
 
             // Composite the blurred level 0 through the rounded-rect mask.
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -1885,6 +1966,8 @@ impl SurfaceGl {
             self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
             self.gl.bind_texture(glow::TEXTURE_2D, None);
         }
+        // The chain in `targets` now matches this key; later frames reuse it.
+        self.blur_key = Some(key);
         true
     }
 
@@ -1910,6 +1993,8 @@ impl SurfaceGl {
                 }
             }
         }
+        // A fresh chain holds no blur yet.
+        self.blur_key = None;
         let mut levels = Vec::new();
         let (mut level_width, mut level_height) = (width, height);
         for _ in 0..4 {
@@ -1972,8 +2057,8 @@ fn poll_result(status: u32) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Api, GlassDraw, Quad, Scene, ShapeDraw, TextDraw, fragment_source, poll_result,
-        rows_bottom_up, vertex_source,
+        Api, BlurKey, GlassDraw, Quad, Scene, ShapeDraw, TextDraw, blur_reusable, fragment_source,
+        poll_result, rows_bottom_up, vertex_source,
     };
     use crate::ui::animation::Visual;
     use crate::ui::theme;
@@ -1989,6 +2074,41 @@ mod tests {
         shape.veil_alpha = 0.4;
         shape.veil_height = 20.0;
         shape
+    }
+
+    #[test]
+    fn the_blur_is_reused_only_for_the_same_video_frame_and_region() {
+        let key = BlurKey {
+            video_frame: 7,
+            region: [10, 20, 300, 200],
+            output: [930, 970],
+        };
+        // Nothing cached yet: the first frame must compute the blur.
+        assert!(!blur_reusable(None, key));
+        assert!(blur_reusable(Some(key), key));
+        // A new video frame invalidates it.
+        assert!(!blur_reusable(
+            Some(key),
+            BlurKey {
+                video_frame: 8,
+                ..key
+            }
+        ));
+        // So does a moved card or a resized output.
+        assert!(!blur_reusable(
+            Some(key),
+            BlurKey {
+                region: [10, 21, 300, 200],
+                ..key
+            }
+        ));
+        assert!(!blur_reusable(
+            Some(key),
+            BlurKey {
+                output: [744, 776],
+                ..key
+            }
+        ));
     }
 
     #[test]

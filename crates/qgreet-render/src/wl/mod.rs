@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData},
     delegate_dispatch2, delegate_registry,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
@@ -64,13 +64,10 @@ const MAX_WINDOW: (u32, u32) = (1280, 720);
 const UNLOCK_FLUSH: Duration = Duration::from_millis(100);
 /// Main-loop tick: audio ramps, the dip, the poster dissolve and the watchdog.
 const TICK: Duration = Duration::from_millis(16);
-/// A live video redraws on its own frames; when they stop the card animates at
-/// ~30 fps so its bobbing chevron keeps moving and the clock changes within a
-/// frame of the new minute.
-const IDLE_REDRAW: Duration = Duration::from_millis(33);
-/// How long without a video frame before the card takes over the redraw clock.
-/// A 24-30 fps video never reaches this; an absent, failed or finished one does.
-const VIDEO_FRAME_GAP: Duration = Duration::from_millis(100);
+/// If no frame callback arrives this long after the last present, draw anyway
+/// and re-arm: a compositor may stop callbacks for an occluded surface, and
+/// the card must not freeze when it becomes visible again.
+const CALLBACK_STALL: Duration = Duration::from_millis(200);
 
 /// Why the renderer leaves its event loop. Only `NoLayerShell`, `NoEgl` and
 /// `ProtocolMismatch` are `EXIT_NO_RETRY`; everything else is a clean exit
@@ -149,10 +146,14 @@ struct Pane {
     gl: Option<SurfaceGl>,
     /// Size used when the compositor's configure says "you choose".
     fallback: (u32, u32),
-    /// The last size the compositor configured.
+    /// The last size the compositor configured (surface/logical coordinates).
     size: (u32, u32),
     /// When this pane last presented a frame (per-output frame timing).
     last_present: Instant,
+    /// A `wl_surface.frame` callback is in flight; do not draw until it fires.
+    callback_armed: bool,
+    /// The armed callback fired: this pane is due to draw on the next tick.
+    frame_ready: bool,
 }
 
 impl std::fmt::Debug for Pane {
@@ -235,11 +236,6 @@ pub(crate) struct State {
     card: crate::ui::card::Card,
     /// Entrance, drag, spring-back and unlock timing (`ui/animation.rs`).
     animation: crate::ui::animation::Animate,
-    /// When a video frame last arrived. While they flow, the frame stream drives
-    /// redraws; when they stop the card falls back to its own redraw clock.
-    last_video_frame: Instant,
-    /// Earliest time for the next card-only redraw.
-    next_idle_redraw: Instant,
     /// `unlockThreshold`: drag distance that unlocks, as a fraction of the
     /// output height (`docs/CONFIG.md`).
     unlock_threshold: f64,
@@ -247,8 +243,22 @@ pub(crate) struct State {
     touches: Vec<wl_touch::WlTouch>,
     /// Set by an input handler; the next drawn frame is attributed to input.
     pending_input: bool,
+    /// A video frame arrived since the last present; the next drawn frame is
+    /// attributed to video.
+    video_due: bool,
     /// Opt-in pacing instrumentation (`QGREET_FRAME_STATS=1`).
     stats: FrameStats,
+    /// The last compositor frame-callback timestamp in ms (the compositor's
+    /// monotonic clock, shared by pointer and touch event times).
+    frame_clock_ms: Option<u32>,
+    /// Milliseconds between the last two frame callbacks, from the compositor's
+    /// own clock: shows whether a jittery cadence is ours or the compositor's.
+    callback_delta_ms: u32,
+    /// Base of the animation clock: the first callback's timestamp and the
+    /// renderer's elapsed time when it arrived, so the clock is continuous from
+    /// before the first frame.
+    clock_base_ms: Option<u32>,
+    clock_base_elapsed: f64,
     /// Standalone `--video` playlist (no `--ipc-fd`).
     standalone: Option<Standalone>,
 }
@@ -434,12 +444,15 @@ impl Client {
             started_once: false,
             card: crate::ui::card::Card::new(),
             animation: crate::ui::animation::Animate::new(),
-            last_video_frame: start,
-            next_idle_redraw: start,
             unlock_threshold: 0.2,
             touches: Vec::new(),
             pending_input: false,
+            video_due: false,
             stats: FrameStats::new(start),
+            frame_clock_ms: None,
+            callback_delta_ms: 0,
+            clock_base_ms: None,
+            clock_base_elapsed: 0.0,
             standalone: None,
         };
 
@@ -685,13 +698,33 @@ impl State {
         }
     }
 
-    /// Seconds since the renderer started: the animation clock.
+    /// Seconds since the renderer started: the animation clock. Before the
+    /// first frame callback it falls back to `Instant`; the first callback
+    /// rebases it (`clock_base_*`) so it stays continuous.
     fn animation_now(&self) -> f64 {
-        Instant::now()
-            .saturating_duration_since(self.start)
-            .as_secs_f64()
+        match (self.frame_clock_ms, self.clock_base_ms) {
+            (Some(now), Some(base)) => {
+                self.clock_base_elapsed + f64::from(now.wrapping_sub(base)) / 1000.0
+            }
+            _ => self.start.elapsed().as_secs_f64(),
+        }
     }
 
+    /// Remember a compositor timestamp and rebase the animation clock on the
+    /// first one. Callback and input event times share this clock.
+    fn note_frame_clock(&mut self, time: u32) {
+        if self.clock_base_ms.is_none() {
+            self.clock_base_ms = Some(time);
+            self.clock_base_elapsed = self.start.elapsed().as_secs_f64();
+        }
+        self.callback_delta_ms = self
+            .frame_clock_ms
+            .map_or(0, |previous| time.wrapping_sub(previous));
+        self.frame_clock_ms = Some(time);
+    }
+
+    /// Arm the surface's frame callback; the next draw waits for it. Called
+    /// after every present so the UI paces on the compositor, not a sleep.
     /// The unlock distance in surface pixels for the output `surface` is on
     /// (`unlockThreshold` is a fraction of the output height).
     fn threshold_for(&self, surface: &wl_surface::WlSurface) -> f32 {
@@ -878,12 +911,13 @@ impl State {
 
         // The card waits for the first video frame, but never longer than the
         // deadline: a broken video must not hide the way to unlock.
+        let animation_now = self.animation_now();
         if self.video.as_ref().and_then(Video::texture).is_some()
             || elapsed >= crate::ui::theme::ENTRANCE_DEADLINE_SECONDS
         {
-            self.animation.begin_entrance(elapsed);
+            self.animation.begin_entrance(animation_now);
         }
-        self.animation.update(elapsed);
+        self.animation.update(animation_now);
 
         let mut redraw = self.animation.is_animating();
         let mut reasons = Reasons::default();
@@ -894,10 +928,15 @@ impl State {
         if let Some(video) = self.video.as_mut()
             && let Some(gl) = self.gl.as_mut()
         {
+            let service_started = Instant::now();
             let service = video.service(gl, now);
+            let service_ms = service_started.elapsed().as_millis();
+            if service_ms >= 20 {
+                tracing::warn!(service_ms, "video service is slow");
+            }
             if service.drew_frame {
-                self.last_video_frame = now;
                 reasons |= Reasons::VIDEO;
+                self.video_due = true;
             }
             redraw |= service.drew_frame;
             messages = service.messages;
@@ -919,27 +958,35 @@ impl State {
         if self.poster_started.is_some() || self.dip.is_some() {
             redraw = true;
         }
-        // No video frames (none configured, mpv failed, or the playlist ended)
-        // would otherwise freeze the clock and the bobbing chevron. The card
-        // redraws itself at ~30 fps; with a live video its frames already
-        // drive the same redraws, so this only fills the gaps.
-        let since_frame = now.saturating_duration_since(self.last_video_frame);
-        let card_visible = !self.animation.is_hidden(elapsed);
+        // The chevron bobs forever, so a visible card is always an animation:
+        // every frame callback draws, whether or not the video produced a frame.
+        let card_visible = !self.animation.is_hidden(animation_now);
         if card_visible {
-            // The chevron bobs forever, so the visible card is always an
-            // animation even when no entrance/drag/spring/unlock is running.
             reasons |= Reasons::ANIMATION;
-        }
-        if card_needs_idle_frames(card_visible, since_frame) && now >= self.next_idle_redraw {
-            self.next_idle_redraw = now + IDLE_REDRAW;
             redraw = true;
-            reasons |= Reasons::IDLE;
         }
         if redraw {
             if std::mem::take(&mut self.pending_input) {
                 reasons |= Reasons::INPUT;
             }
-            self.redraw_panes(now, reasons);
+            // While the card is visible the frame callback is the only draw
+            // clock (see `CompositorHandler::frame`): a second, tick-driven
+            // draw would race it and miss every other vblank. The tick draws
+            // when the card is hidden (video only), as a fallback when the
+            // callback chain stalls, and whenever no pane has a callback armed
+            // (a hidden phase skipped the draw and would otherwise leave the
+            // chain dead until the stall timeout).
+            let stalled = self
+                .panes
+                .iter()
+                .any(|pane| now.saturating_duration_since(pane.last_present) >= CALLBACK_STALL);
+            let armed = self.panes.iter().any(|pane| pane.callback_armed);
+            if !card_visible || stalled || !armed {
+                if std::mem::take(&mut self.video_due) {
+                    reasons |= Reasons::VIDEO;
+                }
+                self.redraw_panes(now, animation_now, reasons);
+            }
         }
         self.stats.tick(now);
 
@@ -966,6 +1013,7 @@ impl State {
     fn current_frame(&self, now: Instant) -> Frame {
         let mut frame = Frame::gradient();
         frame.video = self.video.as_ref().and_then(Video::texture);
+        frame.video_frame = self.video.as_ref().map_or(0, Video::frame_count);
         frame.video_alpha = 1.0;
         if let Some(poster) = self.poster {
             let fade = self.poster_started.map_or(0.0, |start| {
@@ -983,15 +1031,38 @@ impl State {
         frame
     }
 
-    fn redraw_panes(&mut self, now: Instant, reasons: Reasons) {
+    fn redraw_panes(&mut self, now: Instant, animation_now: f64, reasons: Reasons) {
         let frame = self.current_frame(now);
-        let panes: Vec<(wl_surface::WlSurface, (u32, u32))> = self
+        let panes: Vec<(wl_surface::WlSurface, (u32, u32), bool, bool)> = self
             .panes
             .iter()
-            .map(|pane| (pane.wl_surface().clone(), pane.size))
+            .enumerate()
+            .map(|(index, pane)| {
+                // Draw when the compositor says the surface is ready. If the
+                // callback chain is idle (the first frame after a hidden card,
+                // or a compositor that stopped sending callbacks), draw anyway
+                // so the card can appear; the draw re-arms the chain.
+                let ready = pane_is_ready(
+                    pane.frame_ready,
+                    pane.callback_armed,
+                    now.saturating_duration_since(pane.last_present),
+                );
+                (pane.wl_surface().clone(), pane.size, index == 0, ready)
+            })
             .collect();
-        for (index, (surface, (width, height))) in panes.into_iter().enumerate() {
-            self.draw_pane(&surface, width, height, &frame, reasons, index == 0);
+        for (surface, (width, height), first, ready) in panes {
+            if !ready {
+                continue;
+            }
+            self.draw_pane(
+                &surface,
+                width,
+                height,
+                &frame,
+                animation_now,
+                reasons,
+                first,
+            );
         }
     }
 
@@ -1104,6 +1175,8 @@ impl State {
                 fallback,
                 size: fallback,
                 last_present: Instant::now(),
+                callback_armed: false,
+                frame_ready: true,
             });
         } else {
             let Some(layer_shell) = self.layer_shell.as_ref() else {
@@ -1129,6 +1202,8 @@ impl State {
                 fallback,
                 size: fallback,
                 last_present: Instant::now(),
+                callback_armed: false,
+                frame_ready: true,
             });
         }
     }
@@ -1179,16 +1254,19 @@ impl State {
 
     /// Create or resize the EGL surface for `surface`, draw one frame and
     /// report the first presented frame once.
+    #[allow(clippy::too_many_arguments)]
     fn draw_pane(
         &mut self,
         surface: &wl_surface::WlSurface,
         width: u32,
         height: u32,
         frame: &Frame,
+        animation_now: f64,
         reasons: Reasons,
         record_stats: bool,
     ) {
         let serial = self.video.as_ref().map_or(0, Video::serial);
+        let qh = self.qh.clone();
         let mut creation_failed = false;
         let mut draw_failed = false;
         let mut presented: Option<Instant> = None;
@@ -1207,21 +1285,20 @@ impl State {
         let (width, height) = (width.max(1), height.max(1));
 
         // Text textures live in the share group, so the card is built once and
-        // every pane can draw it.
-        let elapsed = Instant::now()
-            .saturating_duration_since(self.start)
-            .as_secs_f64();
+        // every pane can draw it. The scene's animation clock is the compositor
+        // frame callback time, not a renderer-local timer.
         // Fully transparent (before the entrance, after the unlock) or a dev
         // `--no-ui` run: draw the video alone, exactly as if there were no UI.
-        let hidden = self.dev_no_ui || self.animation.is_hidden(elapsed);
+        let hidden = self.dev_no_ui || self.animation.is_hidden(animation_now);
         let mut scene = Scene::default();
         if !hidden && let Some(gl) = self.gl.as_mut() {
             scene = self.card.scene(
                 gl,
                 (width, height),
                 1.0,
-                self.animation.visual(elapsed),
+                self.animation.visual(animation_now),
                 chrono::Local::now(),
+                animation_now,
             );
         }
         let scene = if hidden { None } else { Some(&scene) };
@@ -1249,17 +1326,40 @@ impl State {
                 }
             }
 
+            if !creation_failed && !pane.callback_armed {
+                // Request the callback before the commit below: a callback
+                // requested after the commit would only fire after the *next*
+                // one, capping the UI at the stall timeout.
+                pane.callback_armed = true;
+                surface.frame(&qh, FrameCallbackData(surface.clone()));
+            }
+
             if !creation_failed && let Some(gl) = pane.gl.as_mut() {
+                let before = gl.blur_counts();
+                let uploads_before = self.card.uploads();
+                let draw_started = Instant::now();
                 let result: Result<(), GlError> = gl
                     .resize(width, height)
                     .and_then(|()| gl.draw(frame, scene));
+                let draw_ms = draw_started.elapsed().as_millis();
+                let after = gl.blur_counts();
+                if record_stats {
+                    self.stats.add_blur(
+                        after.computes.saturating_sub(before.computes),
+                        after.reuses.saturating_sub(before.reuses),
+                    );
+                    self.stats
+                        .add_uploads(self.card.uploads().saturating_sub(uploads_before));
+                }
                 match result {
                     Ok(()) => {
                         let now = Instant::now();
                         let frame_ms = now.saturating_duration_since(pane.last_present).as_millis();
                         pane.last_present = now;
                         presented = Some(now);
-                        tracing::debug!(frame_ms, serial, "frame");
+                        pane.frame_ready = false;
+                        let callback_delta_ms = self.callback_delta_ms;
+                        tracing::debug!(frame_ms, draw_ms, callback_delta_ms, serial, "frame");
                     }
                     Err(error) => {
                         tracing::error!(%error, "EGL draw failed");
@@ -1379,11 +1479,11 @@ fn first_exit(slot: &mut Option<Exit>, exit: Exit) -> bool {
     true
 }
 
-/// Whether the card needs its own redraw clock: it is on screen and no video
-/// frame has arrived recently. A live video otherwise supplies the frames that
-/// keep the chevron bobbing and let the clock notice a new minute.
-fn card_needs_idle_frames(card_visible: bool, since_video_frame: Duration) -> bool {
-    card_visible && since_video_frame >= VIDEO_FRAME_GAP
+/// Whether a pane may draw now. A frame callback is the normal gate; without
+/// one in flight (or after a long stall) drawing is allowed so the card can
+/// appear and a stopped callback chain can be restarted.
+fn pane_is_ready(frame_ready: bool, callback_armed: bool, since_present: Duration) -> bool {
+    frame_ready || !callback_armed || since_present >= CALLBACK_STALL
 }
 
 /// Indices of the advertised outputs the `monitors` config asks for, in
@@ -1450,9 +1550,36 @@ impl CompositorHandler for State {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _time: u32,
+        surface: &wl_surface::WlSurface,
+        time: u32,
     ) {
+        self.note_frame_clock(time);
+        self.stats.add_callback();
+        if let Some(pane) = self
+            .panes
+            .iter_mut()
+            .find(|pane| pane.wl_surface() == surface)
+        {
+            pane.callback_armed = false;
+            pane.frame_ready = true;
+        }
+        // Draw now, in the callback: a draw deferred to the next 16 ms tick
+        // lands one vblank late and presents every other refresh. The tick
+        // still handles video frames and state changes.
+        let animation_now = self.animation_now();
+        self.animation.update(animation_now);
+        if !self.animation.is_hidden(animation_now) {
+            let now = Instant::now();
+            let mut reasons = Reasons::ANIMATION;
+            if std::mem::take(&mut self.pending_input) {
+                reasons |= Reasons::INPUT;
+            }
+            if std::mem::take(&mut self.video_due) {
+                reasons |= Reasons::VIDEO;
+            }
+            self.redraw_panes(now, animation_now, reasons);
+            self.stats.tick(now);
+        }
         self.mark_first_frame();
     }
 
@@ -1535,7 +1662,16 @@ impl LayerShellHandler for State {
         let surface = layer.wl_surface().clone();
         let (width, height) = configure.new_size;
         let frame = self.current_frame(Instant::now());
-        self.draw_pane(&surface, width, height, &frame, Reasons::INITIAL, true);
+        let animation_now = self.animation_now();
+        self.draw_pane(
+            &surface,
+            width,
+            height,
+            &frame,
+            animation_now,
+            Reasons::INITIAL,
+            true,
+        );
     }
 }
 
@@ -1557,11 +1693,13 @@ impl WindowHandler for State {
         let width = configure.new_size.0.map(std::num::NonZeroU32::get);
         let height = configure.new_size.1.map(std::num::NonZeroU32::get);
         let frame = self.current_frame(Instant::now());
+        let animation_now = self.animation_now();
         self.draw_pane(
             &surface,
             width.unwrap_or(0),
             height.unwrap_or(0),
             &frame,
+            animation_now,
             Reasons::INITIAL,
             true,
         );
@@ -1895,8 +2033,8 @@ delegate_dispatch2!(State);
 #[cfg(test)]
 mod tests {
     use super::{
-        Exit, VIDEO_FRAME_GAP, batch_exit, capability_counts, card_needs_idle_frames, first_exit,
-        ipc_reader, selected_indices,
+        Exit, batch_exit, capability_counts, first_exit, ipc_reader, pane_is_ready,
+        selected_indices,
     };
     use crate::ipc::Ipc;
     use qgreet_proto::{Monitors, PROTOCOL_VERSION, SupervisorMsg, exit};
@@ -2066,23 +2204,25 @@ mod tests {
     }
 
     #[test]
-    fn the_card_redraws_itself_only_when_video_frames_stop() {
-        // A hidden card never needs frames; a live video supplies them.
-        assert!(!card_needs_idle_frames(
+    fn a_pane_draws_only_on_its_frame_callback_or_when_the_chain_stalls() {
+        // A fired callback always allows a draw.
+        assert!(pane_is_ready(
+            true,
+            true,
+            std::time::Duration::from_millis(1)
+        ));
+        // An armed callback that has not fired gates the draw...
+        assert!(!pane_is_ready(
             false,
-            std::time::Duration::from_secs(5)
-        ));
-        assert!(!card_needs_idle_frames(
             true,
-            std::time::Duration::from_millis(40)
+            std::time::Duration::from_millis(1)
         ));
-        // A stalled or absent video (100 ms without a frame) hands the redraw
-        // clock to the card, so the chevron keeps bobbing and the clock can
-        // notice a new minute.
-        assert!(card_needs_idle_frames(true, VIDEO_FRAME_GAP));
-        assert!(card_needs_idle_frames(
+        // ...until the chain stalls, or none is in flight.
+        assert!(pane_is_ready(
+            false,
             true,
-            std::time::Duration::from_secs(5)
+            std::time::Duration::from_secs(1)
         ));
+        assert!(pane_is_ready(false, false, std::time::Duration::ZERO));
     }
 }

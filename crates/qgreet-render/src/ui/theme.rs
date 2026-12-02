@@ -43,6 +43,12 @@ pub const DRAG_SCALE: f32 = 0.045;
 /// An upward flick faster than this (logical px/s) unlocks before the full
 /// threshold. A pause before release is not a flick.
 pub const FLICK_VELOCITY: f32 = 900.0;
+/// Spring-back: a critically damped spring (no oscillation, no overshoot of
+/// rest beyond what the release velocity carries), integrated analytically from
+/// the release position and velocity. `SPRING_OMEGA` is the undamped angular
+/// frequency in rad/s; `SPRING_SECONDS` is how long the visual is drawn before
+/// it is retired (omega x seconds ~ 8, i.e. the residual is ~0.3 %).
+pub const SPRING_OMEGA: f64 = 18.0;
 pub const SPRING_SECONDS: f64 = 0.45;
 /// Unlock: fade out while growing 1.045x and rising, in 520 ms.
 pub const UNLOCK_SECONDS: f64 = 0.52;

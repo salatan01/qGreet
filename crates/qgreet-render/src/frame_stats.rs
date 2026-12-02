@@ -22,10 +22,9 @@ impl Reasons {
     pub(crate) const ANIMATION: Self = Self(1 << 1);
     pub(crate) const CLOCK: Self = Self(1 << 2);
     pub(crate) const INPUT: Self = Self(1 << 3);
-    pub(crate) const IDLE: Self = Self(1 << 4);
-    pub(crate) const INITIAL: Self = Self(1 << 5);
+    pub(crate) const INITIAL: Self = Self(1 << 4);
 
-    const COUNT: usize = 6;
+    const COUNT: usize = 5;
 
     #[cfg(test)]
     pub(crate) const fn contains(self, other: Self) -> bool {
@@ -91,8 +90,15 @@ pub(crate) struct FrameStats {
     intervals: Vec<f64>,
     over_1_5x: u32,
     frames: u32,
+    /// Frame callbacks received in this window (presents must not exceed it).
+    callbacks: u32,
     reason_counts: [u32; Reasons::COUNT],
     refresh_hz: f64,
+    /// Blur-chain recomputations and reuses in this window (from the panes).
+    blur_computes: u64,
+    blur_reuses: u64,
+    /// Text textures uploaded in this window.
+    texture_uploads: u64,
 }
 
 impl std::fmt::Debug for FrameStats {
@@ -119,8 +125,12 @@ impl FrameStats {
             intervals: Vec::new(),
             over_1_5x: 0,
             frames: 0,
+            callbacks: 0,
             reason_counts: [0; Reasons::COUNT],
             refresh_hz: 60.0,
+            blur_computes: 0,
+            blur_reuses: 0,
+            texture_uploads: 0,
         }
     }
 
@@ -183,12 +193,35 @@ impl FrameStats {
         }
     }
 
+    /// Count one received `wl_surface.frame` callback.
+    pub(crate) fn add_callback(&mut self) {
+        if self.enabled {
+            self.callbacks = self.callbacks.saturating_add(1);
+        }
+    }
+
+    /// Count the blur work of one drawn pane: how many times the chain was
+    /// recomputed and how many times the previous blur was reused.
+    pub(crate) fn add_blur(&mut self, computes: u64, reuses: u64) {
+        self.blur_computes = self.blur_computes.saturating_add(computes);
+        self.blur_reuses = self.blur_reuses.saturating_add(reuses);
+    }
+
+    /// Count text textures uploaded since the last call.
+    pub(crate) fn add_uploads(&mut self, uploads: u64) {
+        self.texture_uploads = self.texture_uploads.saturating_add(uploads);
+    }
+
     fn reset(&mut self, now: Instant) {
         self.window_start = now;
         self.intervals.clear();
         self.over_1_5x = 0;
         self.frames = 0;
+        self.callbacks = 0;
         self.reason_counts = [0; Reasons::COUNT];
+        self.blur_computes = 0;
+        self.blur_reuses = 0;
+        self.texture_uploads = 0;
         // Do not count the cross-window gap as an interval.
         self.last_present = None;
     }
@@ -198,10 +231,11 @@ impl FrameStats {
             .saturating_duration_since(self.window_start)
             .as_secs_f64()
             * 1000.0;
-        let [video, animation, clock, input, idle, initial] = self.reason_counts;
+        let [video, animation, clock, input, initial] = self.reason_counts;
         let Some(summary) = summarise(&self.intervals, 1000.0 / self.refresh_hz) else {
             tracing::info!(
                 frames = self.frames,
+                callbacks = self.callbacks,
                 window_ms,
                 over_1_5x = 0,
                 refresh_hz = format_args!("{:.2}", self.refresh_hz),
@@ -209,14 +243,17 @@ impl FrameStats {
                 animation,
                 clock,
                 input,
-                idle,
                 initial,
+                blur_computed = self.blur_computes,
+                blur_reused = self.blur_reuses,
+                textures_uploaded = self.texture_uploads,
                 "frame stats: no interval sample this window"
             );
             return;
         };
         tracing::info!(
             frames = self.frames,
+            callbacks = self.callbacks,
             window_ms,
             samples = summary.samples,
             avg_ms = format_args!("{:.2}", summary.avg_ms),
@@ -228,8 +265,10 @@ impl FrameStats {
             animation,
             clock,
             input,
-            idle,
             initial,
+            blur_computed = self.blur_computes,
+            blur_reused = self.blur_reuses,
+            textures_uploaded = self.texture_uploads,
             "frame stats"
         );
     }
@@ -277,7 +316,7 @@ mod tests {
         );
         stats.present(now + step * 2, Reasons::INPUT);
         assert_eq!(stats.frames, 3);
-        assert_eq!(stats.reason_counts, [2, 2, 1, 1, 0, 0]);
+        assert_eq!(stats.reason_counts, [2, 2, 1, 1, 0]);
         assert!((Reasons::VIDEO | Reasons::CLOCK).contains(Reasons::CLOCK));
         assert!(!Reasons::VIDEO.contains(Reasons::CLOCK));
     }
