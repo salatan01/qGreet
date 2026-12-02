@@ -2,4 +2,5 @@
 //! atlas and the glass shader plumbing. `theme` is the only place UI constants
 //! live; the owner tunes the look there.
 
+pub(crate) mod text;
 pub(crate) mod theme;
