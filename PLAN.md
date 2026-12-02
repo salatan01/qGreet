@@ -208,14 +208,26 @@ bottom-right placement with margins scaled by output height, WELCOME label, larg
 clock, date, avatar circle with initial, username, "Swipe up" hint with a bobbing chevron,
 entrance animation after first video frame (or 1.6 s), drag/spring/flick, unlock animation.
 Acceptance:
-- [ ] [S] over `d_checker`, the region inside the card has pixel variance at least 10x lower
+- [x] [S] over `d_checker`, the region inside the card has pixel variance at least 10x lower
       than the same region without blur (script in `tests/`), and text pixels stay readable
       (contrast ratio >= 4.5:1 against the local background for the clock)
-- [ ] [S] the video outside the card is bit-identical to the video without the UI (card
-      only affects its own rectangle plus shadow)
-- [ ] [S] screenshots committed to `docs/screens/` for: idle, mid-drag, after spring-back
-- [ ] [S] `blur:false` renders a translucent card without GL errors
-- [ ] [S] no GL errors (`glGetError`/debug callback) in a 2-minute run
+      (evidence: `tests/m5-visual.sh` on a lossless frozen `d_checker` frame, card patch
+      `60x50+1160+505`: raw stddev 0.2046 vs 0.0123 blurred = 16.6x; `blur:false` 0.0505.
+      `theme::tests::clock_contrast_is_wcag_aa_against_the_brightest_frame` = 5.7:1 against
+      the 60 % tint over pure white, the worst case any video can produce)
+- [x] [S] the video outside the card is bit-identical to the video without the UI (card
+      only affects its own rectangle plus shadow) (evidence: `tests/m5-visual.sh`, UI vs
+      `--no-ui` run of the same frame, difference outside the card+shadow mask: max 0)
+- [x] [S] screenshots committed to `docs/screens/` for: idle, mid-drag, after spring-back
+      (evidence: `m5-idle.png`, `m5-mid-drag.png` (card lifted and faded), `m5-spring-back.png`
+      (identical position to idle); one idle shot per fixture: `m5-idle-{a_testsrc,b_bars,
+      c_gradient,d_checker}.png`)
+- [x] [S] `blur:false` renders a translucent card without GL errors
+      (evidence: `tests/m5-visual.sh` third run `--no-blur`: `dev visual flags active ...
+      no_blur=true`, card visible in `docs/screens/m5-no-blur.png`, 0 `GL error`)
+- [x] [S] no GL errors (`glGetError`/debug callback) in a 2-minute run
+      (evidence: `tests/m5-gl-run.sh`: 1619 frames in 125 s, 0 GL errors; the renderer also
+      drains the share context every 30 calls)
 - [ ] [U] owner confirms the look is "smooth and elegant" on real hardware (this is the
       owner's subjective gate; iterate on shader constants in one file `ui/theme.rs`)
 

@@ -106,3 +106,40 @@ journalctl --user -u qgreet -b --since '1 min ago' -o cat | grep -E \
 Expect `audio enabled (volume is not managed)`, then audible sound that ramps in over ~400 ms
 (and mutes on unlock). If the machine is muted or has no sink, say so; the logic is already
 covered by the `ao=null` dev run, this box only checks the real device path.
+## M5 - the owner's look/feel gate
+
+Only one M5 box needs the owner: "smooth and elegant" is subjective and cannot be measured
+on llvmpipe. Everything else in M5 is proven under the headless compositor
+(`tests/m5-visual.sh`, `tests/m5-gl-run.sh`, `docs/screens/`).
+
+```
+# Safe dev run on the real desktop (windowed, audio untouched, dev state in .dev/):
+just dev
+```
+
+1. **Look** (`[U]`). With the window in front and a real video playing:
+   - the card sits bottom-right with the same margin from the right and bottom edges;
+   - WELCOME, thin clock, date, avatar + name and the bobbing "Swipe up" chevron are all
+     inside the card, with no overlapping lines and no clipped long usernames;
+   - the video is clear everywhere except the card and its soft shadow; the card shows a
+     blurred, tinted copy of what is behind it, a hairline border and a top highlight;
+   - the clock stays readable over bright footage (compare with a bright frame such as
+     `fixtures/videos/b_bars.mp4`).
+
+   If anything looks off, list the item and the desired direction; the numbers live only in
+   `crates/qgreet-render/src/ui/theme.rs` (card fractions, blur tint/veil, motion timing).
+
+2. **Motion**. Watch a full entrance after the first video frame, drag the card up with the
+   mouse or a touchscreen (it follows the finger, shrinks and fades), release below the
+   threshold (springs back) and flick up (520 ms fade + 1.045x growth, then exit 0). Enter
+   and Escape must still unlock, and the cursor must never be visible over the greeter.
+   Judge smoothness on the real GPU at the panel's refresh rate; the devShell runs llvmpipe.
+
+3. **Real output size / scale**. On the real login (niri), the card is sized from the
+   configured output, so check it on the laptop panel and on an external monitor if one is
+   attached. Two outputs at different sizes are the case the headless rig cannot reproduce.
+   On a panel whose niri scale is above 1, also judge sharpness: the renderer draws in
+   logical surface coordinates (no `set_buffer_scale`), so the compositor upscales the
+   buffer by the scale factor (see `docs/DECISIONS.md`); text and video are 1x pixels. If
+   that looks soft next to native apps, say so - rendering at physical pixels is a contained
+   follow-up, not part of this milestone.

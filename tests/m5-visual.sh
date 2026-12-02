@@ -38,6 +38,14 @@ for tool in ffmpeg grim magick; do
     exit 2
   }
 done
+[ -x target/debug/qgreet-render ] || {
+  echo "m5-visual.sh: build the renderer first (cargo build -p qgreet-render)" >&2
+  exit 2
+}
+[ -f fixtures/videos/d_checker.mp4 ] || {
+  echo "m5-visual.sh: run 'just fixtures' first" >&2
+  exit 2
+}
 
 # Card geometry for the 1280x720 headless output, from ui/theme.rs:
 #   width  = clamp(0.18 * 1280, 300, 460) = 300
