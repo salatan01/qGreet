@@ -41,7 +41,7 @@ The supervisor watches the config directory (inotify, 300 ms debounce). All keys
 | `audio` | bool | `true` | `false` = mpv uses the null audio output |
 | `hwdec` | string | `"auto-safe"` | mpv hwdec value (`auto-safe`, `vaapi`, `no`, ...) |
 | `dipMs` | int 0-2000 | `350` | dip-through-gradient duration when the video changes |
-| `monitors` | `"all"` \| `"primary"` \| string[] | `"all"` | which outputs get a window; names as reported by the compositor |
+| `monitors` | `"all"` \| `"primary"` \| string[] | `"all"` | which outputs get a window; names as reported by the compositor; `"primary"` = the first advertised output; a name list that matches no output shows every output (fail open) |
 | `userName` | string or null | `null` | shown name; `null` = login name (`$USER`, then passwd entry) |
 | `timeFormat` | string | `"%H:%M"` | chrono/strftime format |
 | `dateFormat` | string | `"%A, %-d %B"` | chrono/strftime format |

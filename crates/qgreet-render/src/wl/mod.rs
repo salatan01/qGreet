@@ -41,7 +41,7 @@ use wayland_client::{
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
 };
 
-use qgreet_proto::{RendererMsg, SupervisorMsg, exit, poster::Poster};
+use qgreet_proto::{Monitors, RendererMsg, SupervisorMsg, exit, poster::Poster};
 
 use crate::cli;
 use crate::faults::{self, Fault};
@@ -180,6 +180,8 @@ pub(crate) struct State {
     outputs: OutputState,
     seats: SeatState,
     compositor: CompositorState,
+    /// The event-queue handle panes need; cloned cheaply when a pane is added.
+    qh: QueueHandle<State>,
     layer_shell: Option<LayerShell>,
     xdg_shell: Option<XdgShell>,
     gl: Option<Gl>,
@@ -211,6 +213,12 @@ pub(crate) struct State {
     /// When the current video change started; drives the 350 ms dip.
     dip: Option<Instant>,
     dip_ms: Duration,
+    /// Which outputs get a pane (`docs/CONFIG.md`). Starts as all and is
+    /// replaced the first time the supervisor's config arrives.
+    monitors: Monitors,
+    /// Re-apply `monitors` after an output disappears; the removal handler runs
+    /// before `OutputState` forgets the output, so it cannot reconcile itself.
+    reconcile: bool,
     started_once: bool,
     /// Standalone `--video` playlist (no `--ipc-fd`).
     standalone: Option<Standalone>,
@@ -367,6 +375,7 @@ impl Client {
             outputs: OutputState::new(&globals, &qh),
             seats: SeatState::new(&globals, &qh),
             compositor,
+            qh: qh.clone(),
             layer_shell,
             xdg_shell,
             gl: Some(gl),
@@ -390,6 +399,8 @@ impl Client {
             poster_started: None,
             dip: None,
             dip_ms: Duration::from_millis(350),
+            monitors: Monitors::All,
+            reconcile: false,
             started_once: false,
             standalone: None,
         };
@@ -426,7 +437,7 @@ impl Client {
         if args.windowed {
             self.state.create_window(&qh);
         } else {
-            self.state.create_layer_panes(&qh);
+            self.state.apply_monitors();
         }
 
         if let Err(error) = self.event_queue.roundtrip(&mut self.state) {
@@ -652,6 +663,8 @@ impl State {
                         "config received"
                     );
                     self.dip_ms = Duration::from_millis(u64::from(ui.dip_ms));
+                    self.monitors = ui.monitors.clone();
+                    self.apply_monitors();
                     if let Some(video) = self.video.as_mut() {
                         video.set_hwdec(&ui.hwdec);
                         video.set_audio_allowed(ui.audio);
@@ -767,6 +780,13 @@ impl State {
     /// One main-loop tick: timers, mpv events/frames, animations, redraws.
     fn tick(&mut self) {
         let now = Instant::now();
+        if self.reconcile {
+            self.reconcile = false;
+            self.apply_monitors();
+            if self.panes.is_empty() && self.outputs.outputs().next().is_none() {
+                self.finish(Exit::CompositorGone);
+            }
+        }
         if let Some(exit) = self.check_timers() {
             self.finish(exit);
             return;
@@ -972,14 +992,42 @@ impl State {
         }
     }
 
-    fn create_layer_panes(&mut self, qh: &QueueHandle<Self>) {
+    /// Reconcile the panes with `self.monitors`: one pane per selected output, and
+    /// none for the outputs the config leaves out. New outputs are picked up by
+    /// `new_output`; a disappearing primary sets `reconcile` for the next tick.
+    fn apply_monitors(&mut self) {
+        if self.windowed {
+            return;
+        }
         let outputs: Vec<_> = self.outputs.outputs().collect();
         if outputs.is_empty() {
             tracing::warn!("the compositor advertises no outputs yet; waiting for one");
             return;
         }
-        for output in outputs {
-            self.add_pane(qh, Some(output));
+        let names: Vec<Option<String>> = outputs
+            .iter()
+            .map(|output| self.outputs.info(output).and_then(|info| info.name))
+            .collect();
+        let selected = selected_indices(&self.monitors, &names);
+
+        self.panes.retain(|pane| {
+            pane.output
+                .as_ref()
+                .and_then(|output| outputs.iter().position(|candidate| candidate == output))
+                .is_some_and(|index| selected.contains(&index))
+        });
+        let qh = self.qh.clone();
+        for (index, output) in outputs.iter().enumerate() {
+            if !selected.contains(&index) {
+                continue;
+            }
+            if !self
+                .panes
+                .iter()
+                .any(|pane| pane.output.as_ref() == Some(output))
+            {
+                self.add_pane(&qh, Some(output.clone()));
+            }
         }
     }
 
@@ -1150,6 +1198,37 @@ fn first_exit(slot: &mut Option<Exit>, exit: Exit) -> bool {
     true
 }
 
+/// Indices of the advertised outputs the `monitors` config asks for, in
+/// advertised order. `primary` is the first output the compositor advertises
+/// (`docs/ARCHITECTURE.md` section 5), which is also the fallback for an
+/// unmatched named list: a misnamed monitor must never hide the greeter.
+fn selected_indices(monitors: &Monitors, names: &[Option<String>]) -> Vec<usize> {
+    match monitors {
+        Monitors::All => (0..names.len()).collect(),
+        Monitors::Primary => (0..names.len()).take(1).collect(),
+        Monitors::Named(wanted) => {
+            let picked: Vec<usize> = names
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| {
+                    name.as_deref()
+                        .is_some_and(|name| wanted.iter().any(|want| want == name))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if picked.is_empty() && !names.is_empty() {
+                tracing::warn!(
+                    ?wanted,
+                    "no advertised output matches monitors; showing the greeter on all outputs"
+                );
+                (0..names.len()).collect()
+            } else {
+                picked
+            }
+        }
+    }
+}
+
 /// A seat capability suppresses the no-input fail-open only once its handler
 /// exists: a broken keymap that fails `get_keyboard` must not leave a greeter no
 /// key can dismiss. Touch needs no handler in M3, so it always counts.
@@ -1216,12 +1295,14 @@ impl OutputHandler for State {
     fn new_output(
         &mut self,
         _conn: &Connection,
-        qh: &QueueHandle<Self>,
-        output: wl_output::WlOutput,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
     ) {
         tracing::info!("output appeared");
         if self.hotplug {
-            self.add_pane(qh, Some(output));
+            // The new output is already in `OutputState`, so reconcile decides
+            // from the current `monitors` whether it gets a pane.
+            self.apply_monitors();
         }
     }
 
@@ -1242,9 +1323,10 @@ impl OutputHandler for State {
         tracing::info!("an output disappeared");
         self.panes
             .retain(|pane| pane.output.as_ref() != Some(&output));
-        if self.panes.is_empty() {
-            self.finish(Exit::CompositorGone);
-        }
+        // `OutputState` still lists this output during the handler; reconcile on
+        // the next tick so a surviving output can become `primary`. Finishing
+        // here would be wrong when `monitors` left this output as the only pane.
+        self.reconcile = true;
     }
 }
 
@@ -1482,9 +1564,9 @@ delegate_dispatch2!(State);
 
 #[cfg(test)]
 mod tests {
-    use super::{Exit, batch_exit, capability_counts, first_exit, ipc_reader};
+    use super::{Exit, batch_exit, capability_counts, first_exit, ipc_reader, selected_indices};
     use crate::ipc::Ipc;
-    use qgreet_proto::{PROTOCOL_VERSION, SupervisorMsg, exit};
+    use qgreet_proto::{Monitors, PROTOCOL_VERSION, SupervisorMsg, exit};
     use smithay_client_toolkit::seat::Capability;
     use std::io;
     use std::os::fd::IntoRawFd;
@@ -1575,6 +1657,69 @@ mod tests {
         #[allow(drop_bounds)]
         fn assert_drop<T: Drop>() {}
         assert_drop::<super::Pane>();
+    }
+
+    fn names(list: &[&str]) -> Vec<Option<String>> {
+        list.iter().map(|name| Some((*name).to_owned())).collect()
+    }
+
+    #[test]
+    fn all_outputs_are_selected_for_all() {
+        assert_eq!(
+            selected_indices(&Monitors::All, &names(&["DP-1", "HDMI-A-1"])),
+            vec![0, 1]
+        );
+        assert!(selected_indices(&Monitors::All, &[]).is_empty());
+    }
+
+    #[test]
+    fn primary_is_the_first_advertised_output() {
+        // ARCHITECTURE 5: primary = the first output the compositor advertises.
+        assert_eq!(
+            selected_indices(&Monitors::Primary, &names(&["DP-1", "HDMI-A-1"])),
+            vec![0]
+        );
+        assert!(selected_indices(&Monitors::Primary, &[]).is_empty());
+    }
+
+    #[test]
+    fn named_selects_only_matching_outputs_in_advertised_order() {
+        assert_eq!(
+            selected_indices(
+                &Monitors::Named(vec!["HDMI-A-1".into(), "DP-1".into()]),
+                &names(&["DP-1", "HDMI-A-1", "eDP-1"])
+            ),
+            vec![0, 1]
+        );
+        // A name that no output reports is ignored, not fatal.
+        assert_eq!(
+            selected_indices(
+                &Monitors::Named(vec!["DP-1".into()]),
+                &names(&["eDP-1", "DP-1"])
+            ),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn a_named_list_that_matches_nothing_falls_back_to_all() {
+        // Fail open: showing the greeter everywhere beats showing it nowhere and
+        // leaving the user on a session they cannot leave.
+        assert_eq!(
+            selected_indices(&Monitors::Named(vec!["DP-9".into()]), &names(&["DP-1"])),
+            vec![0]
+        );
+        // No outputs at all is not a fallback case; there is nothing to show.
+        assert!(selected_indices(&Monitors::Named(vec!["DP-9".into()]), &[]).is_empty());
+    }
+
+    #[test]
+    fn an_output_without_a_name_never_matches_a_named_list() {
+        let anonymous = vec![None, Some("DP-1".to_owned())];
+        assert_eq!(
+            selected_indices(&Monitors::Named(vec!["DP-1".into()]), &anonymous),
+            vec![1]
+        );
     }
 
     #[test]
