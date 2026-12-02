@@ -40,7 +40,9 @@ sd-notify = "0.5.0"
 # `wl_display`/`wl_surface` pointers (the pure-Rust backend hides them).
 smithay-client-toolkit = "0.21.1"
 wayland-client = { version = "0.31.15", features = ["system"] }
-wayland-protocols = { version = "0.32.13", features = ["client"] }
+# `staging` carries wp_fractional_scale_v1 (viewporter is stable); both are
+# needed to render at native pixels on a fractional-scale output.
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 calloop = "0.14.5"
 calloop-wayland-source = "0.4.1"

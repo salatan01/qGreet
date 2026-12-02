@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData},
     delegate_dispatch2, delegate_registry,
+    dispatch2::Dispatch2,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
@@ -40,6 +41,14 @@ use wayland_client::{
     Connection, Proxy, QueueHandle,
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch},
+};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use wayland_protocols::wp::viewporter::client::{
+    wp_viewport::{self, WpViewport},
+    wp_viewporter::{self, WpViewporter},
 };
 
 use qgreet_proto::{Monitors, RendererMsg, SupervisorMsg, exit, poster::Poster};
@@ -146,8 +155,17 @@ struct Pane {
     gl: Option<SurfaceGl>,
     /// Size used when the compositor's configure says "you choose".
     fallback: (u32, u32),
-    /// The last size the compositor configured (surface/logical coordinates).
+    /// The last logical (surface) size the compositor configured.
     size: (u32, u32),
+    /// Physical pixels per logical pixel: `wp_fractional_scale_v1`'s preferred
+    /// scale, else the output's integer scale, else 1.
+    scale: f32,
+    /// `wp_viewport` for this surface when the compositor has viewporter: it
+    /// maps the native-resolution buffer back onto the logical surface size.
+    viewport: Option<WpViewport>,
+    /// `wp_fractional_scale_v1` for this surface, kept so its
+    /// `preferred_scale` events can be matched back to this pane.
+    fractional: Option<WpFractionalScaleV1>,
     /// When this pane last presented a frame (per-output frame timing).
     last_present: Instant,
     /// A `wl_surface.frame` callback is in flight; do not draw until it fires.
@@ -167,12 +185,18 @@ impl std::fmt::Debug for Pane {
     }
 }
 
-impl Pane {
+impl PaneSurface {
     fn wl_surface(&self) -> &wl_surface::WlSurface {
-        match &self.kind {
+        match self {
             PaneSurface::Layer(layer) => layer.wl_surface(),
             PaneSurface::Xdg(window) => window.wl_surface(),
         }
+    }
+}
+
+impl Pane {
+    fn wl_surface(&self) -> &wl_surface::WlSurface {
+        self.kind.wl_surface()
     }
 }
 
@@ -182,6 +206,135 @@ impl Drop for Pane {
         // EGL surface (which refers to this pane's wl_surface) while the
         // wl_surface is still alive, whatever the field order is.
         self.gl.take();
+    }
+}
+
+/// How a pane's logical surface size maps onto its physical buffer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScaleMode {
+    /// Physical pixels per logical pixel.
+    factor: f32,
+    /// `wp_viewport` maps the buffer back onto the logical size (fractional).
+    viewport: bool,
+    /// `wl_surface.set_buffer_scale` for the integer fallback (always >= 1).
+    buffer_scale: i32,
+}
+
+impl ScaleMode {
+    /// No scaling protocol at all: one buffer pixel per logical pixel.
+    const PLAIN: Self = Self {
+        factor: 1.0,
+        viewport: false,
+        buffer_scale: 1,
+    };
+
+    /// The physical buffer size and the factor to lay the card out with.
+    fn buffer(self, width: u32, height: u32) -> ((u32, u32), f32) {
+        let factor = if self.factor.is_finite() && self.factor > 0.0 {
+            self.factor
+        } else {
+            1.0
+        };
+        let physical = (
+            (width as f32 * factor).round().max(1.0) as u32,
+            (height as f32 * factor).round().max(1.0) as u32,
+        );
+        (physical, factor)
+    }
+}
+
+impl Pane {
+    /// Fractional scale through the viewport when both protocols are there;
+    /// otherwise the output's integer scale through `set_buffer_scale`.
+    fn scale_mode(&self) -> ScaleMode {
+        if self.fractional.is_some() && self.viewport.is_some() {
+            return ScaleMode {
+                factor: self.scale,
+                viewport: true,
+                buffer_scale: 1,
+            };
+        }
+        let integer = self.scale.round().max(1.0) as i32;
+        ScaleMode {
+            factor: integer as f32,
+            viewport: false,
+            buffer_scale: integer,
+        }
+    }
+}
+
+/// User data of the viewporter objects: neither interface has events, so the
+/// marker only exists to give them a dispatch target.
+#[derive(Debug, Clone, Copy)]
+struct ViewporterData;
+
+impl Dispatch2<WpFractionalScaleManagerV1, State> for ViewporterData {
+    fn event(
+        &self,
+        _: &mut State,
+        _: &WpFractionalScaleManagerV1,
+        _event: wp_fractional_scale_manager_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
+    }
+}
+
+impl Dispatch2<WpViewporter, State> for ViewporterData {
+    fn event(
+        &self,
+        _: &mut State,
+        _: &WpViewporter,
+        _event: wp_viewporter::Event,
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
+    }
+}
+
+impl Dispatch2<WpViewport, State> for ViewporterData {
+    fn event(
+        &self,
+        _: &mut State,
+        _: &WpViewport,
+        _event: wp_viewport::Event,
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
+    }
+}
+
+/// User data of one `wp_fractional_scale_v1`: the surface it was created for,
+/// so a `preferred_scale` event can be written to the matching pane.
+#[derive(Debug, Clone)]
+struct FractionalScaleData(wl_surface::WlSurface);
+
+impl Dispatch2<WpFractionalScaleV1, State> for FractionalScaleData {
+    fn event(
+        &self,
+        state: &mut State,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
+        // `preferred_scale` is 120ths of a logical pixel, e.g. 150 for 1.25.
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            let factor = scale as f32 / 120.0;
+            if factor.is_finite()
+                && factor > 0.0
+                && let Some(pane) = state
+                    .panes
+                    .iter_mut()
+                    .find(|pane| pane.wl_surface() == &self.0)
+            {
+                tracing::debug!(factor, "compositor preferred fractional scale");
+                pane.scale = factor;
+                // The next draw re-lays out and resizes the buffer; the card is
+                // visible, so the frame callback is already armed.
+                pane.frame_ready = true;
+            }
+        }
     }
 }
 
@@ -234,8 +387,14 @@ pub(crate) struct State {
     started_once: bool,
     /// The frosted-glass card: text cache and the config-driven strings.
     card: crate::ui::card::Card,
-    /// Entrance, drag, spring-back and unlock timing (`ui/animation.rs`).
+    /// Entry / drag / spring / unlock timing (`ui/animation.rs`).
     animation: crate::ui::animation::Animate,
+    /// `wp_viewporter` when advertised: lets a fractional-scale buffer be
+    /// mapped onto the logical surface size.
+    viewporter: Option<WpViewporter>,
+    /// `wp_fractional_scale_manager_v1` when advertised: tells each surface the
+    /// compositor's preferred (possibly fractional) scale.
+    fractional_scale: Option<WpFractionalScaleManagerV1>,
     /// `unlockThreshold`: drag distance that unlocks, as a fraction of the
     /// output height (`docs/CONFIG.md`).
     unlock_threshold: f64,
@@ -336,6 +495,28 @@ impl Client {
             }
         };
 
+        // Native-pixel rendering on a fractional output needs both: viewporter
+        // to map a bigger buffer onto the logical size, fractional-scale to
+        // learn that size's factor. Missing either is a fallback, never fatal.
+        let viewporter = match globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ViewporterData) {
+            Ok(viewporter) => Some(viewporter),
+            Err(error) => {
+                tracing::info!(%error, "wp_viewporter is unavailable; scaling falls back");
+                None
+            }
+        };
+        let fractional_scale =
+            match globals.bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ViewporterData) {
+                Ok(manager) => Some(manager),
+                Err(error) => {
+                    tracing::info!(
+                        %error,
+                        "wp_fractional_scale_v1 is unavailable; using integer scales"
+                    );
+                    None
+                }
+            };
+
         let layer_shell = if args.windowed {
             None
         } else {
@@ -415,6 +596,8 @@ impl Client {
             seats: SeatState::new(&globals, &qh),
             compositor,
             qh: qh.clone(),
+            viewporter,
+            fractional_scale,
             layer_shell,
             xdg_shell,
             gl: Some(gl),
@@ -1153,31 +1336,20 @@ impl State {
             .as_ref()
             .map(|output| self.output_size(output))
             .unwrap_or(FALLBACK_SIZE);
+        let scale = output
+            .as_ref()
+            .map_or(1.0, |output| self.integer_scale(output));
 
-        if self.windowed {
+        let kind = if self.windowed {
             let Some(xdg_shell) = self.xdg_shell.as_ref() else {
                 return;
             };
-            let fallback = (
-                fallback.0.min(MAX_WINDOW.0).max(320),
-                fallback.1.min(MAX_WINDOW.1).max(240),
-            );
             let surface = self.compositor.create_surface(qh);
             let window = xdg_shell.create_window(surface, WindowDecorations::ServerDefault, qh);
             window.set_title("qgreet (windowed)");
             window.set_app_id("qgreet");
             window.set_min_size(Some((320, 240)));
-            window.commit();
-            self.panes.push(Pane {
-                kind: PaneSurface::Xdg(window),
-                output,
-                gl: None,
-                fallback,
-                size: fallback,
-                last_present: Instant::now(),
-                callback_armed: false,
-                frame_ready: true,
-            });
+            PaneSurface::Xdg(window)
         } else {
             let Some(layer_shell) = self.layer_shell.as_ref() else {
                 return;
@@ -1194,18 +1366,66 @@ impl State {
             layer.set_exclusive_zone(-1);
             layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
             layer.set_size(0, 0);
-            layer.commit();
-            self.panes.push(Pane {
-                kind: PaneSurface::Layer(layer),
-                output,
-                gl: None,
-                fallback,
-                size: fallback,
-                last_present: Instant::now(),
-                callback_armed: false,
-                frame_ready: true,
-            });
-        }
+            PaneSurface::Layer(layer)
+        };
+        let fallback = if self.windowed {
+            (
+                fallback.0.min(MAX_WINDOW.0).max(320),
+                fallback.1.min(MAX_WINDOW.1).max(240),
+            )
+        } else {
+            fallback
+        };
+
+        // `wp_fractional_scale_v1` must be created before the surface's first
+        // commit, so both scale objects are made here and the commit follows.
+        let surface = kind.wl_surface().clone();
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|viewporter| viewporter.get_viewport(&surface, qh, ViewporterData));
+        let fractional = match (self.fractional_scale.as_ref(), viewport.as_ref()) {
+            (Some(manager), Some(_)) => Some(manager.get_fractional_scale(
+                &surface,
+                qh,
+                FractionalScaleData(surface.clone()),
+            )),
+            _ => None,
+        };
+        surface.commit();
+
+        tracing::info!(
+            integer_scale = scale,
+            fractional = fractional.is_some(),
+            viewporter = viewport.is_some(),
+            windowed = self.windowed,
+            "pane created"
+        );
+
+        self.panes.push(Pane {
+            kind,
+            output,
+            gl: None,
+            fallback,
+            size: fallback,
+            scale,
+            viewport,
+            fractional,
+            last_present: Instant::now(),
+            callback_armed: false,
+            frame_ready: true,
+        });
+    }
+
+    /// The output's integer scale factor, or 1 when it is unknown.
+    fn integer_scale(&self, output: &wl_output::WlOutput) -> f32 {
+        self.outputs.info(output).map_or(1.0, |info| {
+            if info.scale_factor > 0 {
+                info.scale_factor as f32
+            } else {
+                1.0
+            }
+        })
     }
 
     /// Reconcile the panes with `self.monitors`: one pane per selected output, and
@@ -1272,8 +1492,11 @@ impl State {
         let mut presented: Option<Instant> = None;
         let mut reasons = reasons;
 
-        // The compositor's configure size is in surface (logical) coordinates,
-        // so the card is laid out directly in those units.
+        // The compositor's configure size is in surface (logical) coordinates;
+        // the card lays out in those units, while the buffer itself is sized in
+        // physical pixels. `wp_viewport` maps the bigger buffer back onto the
+        // logical size, or `wl_surface.set_buffer_scale` does it for an integer
+        // scale. Without either protocol the surface stays at 1x.
         let (width, height) = if width == 0 || height == 0 {
             self.panes
                 .iter()
@@ -1283,6 +1506,12 @@ impl State {
             (width, height)
         };
         let (width, height) = (width.max(1), height.max(1));
+        let scale_mode = self
+            .panes
+            .iter()
+            .find(|pane| pane.wl_surface() == surface)
+            .map_or(ScaleMode::PLAIN, Pane::scale_mode);
+        let (physical, render_scale) = scale_mode.buffer(width, height);
 
         // Text textures live in the share group, so the card is built once and
         // every pane can draw it. The scene's animation clock is the compositor
@@ -1294,8 +1523,8 @@ impl State {
         if !hidden && let Some(gl) = self.gl.as_mut() {
             scene = self.card.scene(
                 gl,
-                (width, height),
-                1.0,
+                physical,
+                render_scale,
                 self.animation.visual(animation_now),
                 chrono::Local::now(),
                 animation_now,
@@ -1313,10 +1542,20 @@ impl State {
         {
             pane.size = (width, height);
 
+            // Scale state rides in the same commit as the buffer (`swap_buffers`
+            // commits the surface), before the callback is armed and the frame
+            // is drawn. The viewport destination is the logical size.
+            if let Some(viewport) = pane.viewport.as_ref() {
+                viewport.set_destination(width as i32, height as i32);
+            }
+            if !scale_mode.viewport {
+                surface.set_buffer_scale(scale_mode.buffer_scale);
+            }
+
             if pane.gl.is_none() {
                 let ptr = surface.id().as_ptr().cast::<c_void>();
                 let gl = self.gl.as_ref();
-                match gl.map(|gl| gl.create_surface(ptr, width, height)) {
+                match gl.map(|gl| gl.create_surface(ptr, physical.0, physical.1)) {
                     Some(Ok(surface_gl)) => pane.gl = Some(surface_gl),
                     Some(Err(error)) => {
                         tracing::error!(%error, "cannot create the EGL surface for an output");
@@ -1339,7 +1578,7 @@ impl State {
                 let uploads_before = self.card.uploads();
                 let draw_started = Instant::now();
                 let result: Result<(), GlError> = gl
-                    .resize(width, height)
+                    .resize(physical.0, physical.1)
                     .and_then(|()| gl.draw(frame, scene));
                 let draw_ms = draw_started.elapsed().as_millis();
                 let after = gl.blur_counts();
@@ -1359,7 +1598,14 @@ impl State {
                         presented = Some(now);
                         pane.frame_ready = false;
                         let callback_delta_ms = self.callback_delta_ms;
-                        tracing::debug!(frame_ms, draw_ms, callback_delta_ms, serial, "frame");
+                        tracing::debug!(
+                            frame_ms,
+                            draw_ms,
+                            callback_delta_ms,
+                            serial,
+                            scale = render_scale,
+                            "frame"
+                        );
                     }
                     Err(error) => {
                         tracing::error!(%error, "EGL draw failed");
@@ -1532,9 +1778,29 @@ impl CompositorHandler for State {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _new_factor: i32,
+        surface: &wl_surface::WlSurface,
+        new_factor: i32,
     ) {
+        let factor = new_factor as f32;
+        if !(factor.is_finite() && factor > 0.0) {
+            return;
+        }
+        let Some(pane) = self
+            .panes
+            .iter_mut()
+            .find(|pane| pane.wl_surface() == surface)
+        else {
+            return;
+        };
+        // With fractional scaling the compositor's `preferred_scale` is the
+        // authority; the integer factor here is only the fallback.
+        if pane.fractional.is_some() && pane.viewport.is_some() {
+            return;
+        }
+        if (pane.scale - factor).abs() > 0.01 {
+            pane.scale = factor;
+            pane.frame_ready = true;
+        }
     }
 
     fn transform_changed(
@@ -1625,8 +1891,21 @@ impl OutputHandler for State {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _output: wl_output::WlOutput,
+        output: wl_output::WlOutput,
     ) {
+        let scale = self.integer_scale(&output);
+        for pane in &mut self.panes {
+            if pane.output.as_ref() != Some(&output) {
+                continue;
+            }
+            if pane.fractional.is_some() && pane.viewport.is_some() {
+                continue;
+            }
+            if (pane.scale - scale).abs() > 0.01 {
+                pane.scale = scale;
+                pane.frame_ready = true;
+            }
+        }
     }
 
     fn output_destroyed(
@@ -2033,7 +2312,7 @@ delegate_dispatch2!(State);
 #[cfg(test)]
 mod tests {
     use super::{
-        Exit, batch_exit, capability_counts, first_exit, ipc_reader, pane_is_ready,
+        Exit, ScaleMode, batch_exit, capability_counts, first_exit, ipc_reader, pane_is_ready,
         selected_indices,
     };
     use crate::ipc::Ipc;
@@ -2128,6 +2407,41 @@ mod tests {
         #[allow(drop_bounds)]
         fn assert_drop<T: Drop>() {}
         assert_drop::<super::Pane>();
+    }
+
+    #[test]
+    fn a_scale_mode_sizes_the_buffer_in_physical_pixels() {
+        // A 1.25 output: 1536x864 logical must become a 1920x1080 buffer that
+        // the viewport maps back onto the logical size.
+        let fractional = ScaleMode {
+            factor: 1.25,
+            viewport: true,
+            buffer_scale: 1,
+        };
+        assert_eq!(fractional.buffer(1536, 864), ((1920, 1080), 1.25));
+        // Rounding must never produce an empty buffer for a thin surface.
+        assert_eq!(fractional.buffer(1, 1), ((1, 1), 1.25));
+        // The integer fallback doubles the buffer and the surface scale.
+        let integer = ScaleMode {
+            factor: 2.0,
+            viewport: false,
+            buffer_scale: 2,
+        };
+        assert_eq!(integer.buffer(800, 600), ((1600, 1200), 2.0));
+        assert_eq!(ScaleMode::PLAIN.buffer(800, 600), ((800, 600), 1.0));
+    }
+
+    #[test]
+    fn a_non_finite_scale_falls_back_to_one_to_one() {
+        // A compositor bug must never divide a layout by NaN/zero.
+        for factor in [f32::NAN, f32::INFINITY, 0.0, -1.5] {
+            let broken = ScaleMode {
+                factor,
+                viewport: true,
+                buffer_scale: 1,
+            };
+            assert_eq!(broken.buffer(640, 480), ((640, 480), 1.0));
+        }
     }
 
     fn names(list: &[&str]) -> Vec<Option<String>> {

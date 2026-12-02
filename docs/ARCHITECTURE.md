@@ -80,6 +80,14 @@ only when something changed (new video frame, running animation, new text), driv
 all edges, exclusive zone -1, keyboard interactivity `exclusive`, namespace `qgreet`.
 `--windowed` (dev) creates a normal `xdg_toplevel` instead and never grabs the keyboard.
 
+**Scaling**: the card and its frost targets are rasterised in physical pixels. When the
+compositor offers `wp_fractional_scale_v1` and `wp_viewporter`, each surface takes the
+preferred (possibly fractional) scale, submits a buffer of `round(logical * scale)` and
+sets the viewport destination to the logical size; an integer output scale falls back to
+`wl_surface.set_buffer_scale`, and with neither protocol the surface renders at 1x (still
+correct, only softer). Text is shaped at the physical size, so a card on a 1.25 output is
+as sharp as at 1x. **[call]**
+
 **GL**: EGL context per output surface, all in one share group (glutin). OpenGL ES 3.0 or
 GL 3.3 core, whichever the driver offers; `glow` for calls. mpv's render API supports
 OpenGL only, which is why wgpu/Vulkan are not used. **[call]**
