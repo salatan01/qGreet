@@ -1,0 +1,5 @@
+//! The frosted-glass card (`docs/ARCHITECTURE.md` section 5): layout, text
+//! atlas and the glass shader plumbing. `theme` is the only place UI constants
+//! live; the owner tunes the look there.
+
+pub(crate) mod theme;

@@ -13,6 +13,7 @@ mod gl;
 mod ipc;
 mod locale;
 mod logging;
+mod ui;
 mod video;
 mod wl;
 
