@@ -1,0 +1,228 @@
+# qGreet v0.3 build plan
+
+Read `AGENTS.md` first, then `docs/ARCHITECTURE.md`. This file is the work order: do the
+milestones in order, one at a time. A milestone is done only when every box in its
+**Acceptance** list is checked with evidence (command output or a screenshot path), `just
+check` is green, and you have committed.
+
+Legend: **[S]** verifiable in the sandbox/headless (software GL, fake audio) ·
+**[U]** needs the owner's real machine: do not tick it yourself, write the exact
+instructions into `docs/VERIFY-ON-HARDWARE.md` and stop for the owner.
+
+## What we are building (owner's requirements, verbatim intent)
+
+1. No login manager. On boot the user sees qGreet first. Started by a systemd user unit
+   that Niri's session pulls in (decided).
+2. No PAM. Swipe up with the mouse, or press Enter, to unlock.
+3. UI: one very small box, bottom right, with username, time and date; classic lockscreen
+   feel; frosted glass; **no mouse pointer visible**.
+4. Background video from configured source folder(s) (default `~/qSets/qGreet`):
+   random order via history, **no repeat until every video has played once**; a per-video
+   play count; a startup volume (e.g. 30 %) so speakers never blast and are never muted.
+5. Settings live in the user's file, hot-reloaded, so a future daemon can switch sources
+   live. No system-level settings.
+6. Rust only. Robust, crash-resistant, high performance, fail open.
+
+## Non-goals (do not build)
+
+PAM or any authentication; QML/Qt/Quickshell; themes (only the reserved `theme` key);
+a control socket (file hot-reload is the v1 mechanism); true video crossfade; touching or
+importing from qLock; a settings GUI; X11 support.
+
+## Anti-goals (would make it a failure even if it "works")
+
+A crash or hang that leaves the user without a desktop; any run that changes the
+developer's real system volume; a visible pointer; the video being obscured or dimmed by the
+UI; a repeated video before the bag is exhausted; the supervisor linking any C graphics/media
+library.
+
+---
+
+## M0 - Tooling and scaffold (this commit already contains it)
+
+Deliverable: the workspace, flake, `.envrc`, `.gitignore`, configs, scripts, docs.
+Acceptance:
+- [ ] [S] `nix develop` (or `direnv allow`) enters the shell; `rustc --version` works
+- [ ] [S] `just check` passes on the stubs
+- [ ] [S] `nix flake check --no-build` passes; fix any attribute errors in `flake.nix` /
+      `nix/*.nix` (they were only syntax-parsed by the author, never evaluated)
+- [ ] [S] `just deny` and `just audit` run; adjust `deny.toml` keys if the installed
+      cargo-deny rejects them
+- [ ] [S] `scripts/fixtures.sh` produces `fixtures/videos/*.mp4`
+- [ ] [S] `scripts/headless.sh -- weston-info` (or `wayland-info`) prints a headless
+      compositor's globals, proving the test rig works. Record which globals weston
+      exposes; if `zwlr_layer_shell_v1` is missing, use `sway`/`labwc` headless or `cage`
+      for the layer-shell tests and update `scripts/headless.sh` and `docs/ARCHITECTURE.md` section 9
+
+## M1 - Core logic (`qgreet-proto`, `qgreet-core`)
+
+Port from `reference/v0.2-core/` (tests included), then change to the new schema.
+Deliverable:
+- `qgreet-proto`: all messages from `docs/PROTOCOL.md`, `PROTOCOL_VERSION`, `exit` codes,
+  line codec (`encode_line`, `decode_line` with the 64 KiB cap), round-trip tests.
+- `qgreet-proto` also owns `poster` (key hash, `QGP1` file format, read/write with validation).
+- `qgreet-core`: `history` gains the optional `pending` field and `pre_pick()` (pick without consuming; validated at boot); `config` (layering, per-key leniency, `videoDirectory` as string or list,
+  hot-reload watcher built on `notify` with debounce), `playlist` (bag for `random`,
+  `sequential`, `fixed`; `mark_bad`; source-set key), `history` (atomic), `media`
+  (scan, `recursive`, sniffing), `volume` (retries, read-back, `QGREET_DRY_VOLUME`,
+  `QGREET_WPCTL`), `paths`.
+Acceptance:
+- [ ] [S] >= 80 tests; includes proptests: for any sequence of picks over N files, no file
+      repeats before all N were played, across simulated restarts through the history file
+- [ ] [S] proptest/fuzz: arbitrary bytes as config and as history never panic
+- [ ] [S] config tests cover: layering, bad type -> default, broken file -> last good,
+      string vs list for `videoDirectory`, `~` expansion, hot-reload event on atomic replace
+- [ ] [S] poster format: round-trip; truncated, wrong magic, zero size, absurd dimensions and random bytes are all rejected without panicking; key changes when mtime or size changes
+- [ ] [S] `pending`: valid -> used first; deleted, already played, or from another source set -> ignored; never changes the no-repeat guarantee
+- [ ] [S] cache cleanup: cap enforced oldest-first; posters of deleted videos removed
+- [ ] [S] `cargo tree -p qgreet-core` shows no wayland/glutin/glow/mpv/cosmic crates
+- [ ] [S] `cargo clippy --all-targets -D warnings` clean with the workspace lints (no
+      `unwrap`/`expect`/`panic` outside tests)
+
+## M2 - Supervisor (`qgreetd`, `qgreet-fake-render`)
+
+Deliverable: the supervisor exactly as in `docs/ARCHITECTURE.md` section 6, plus the fake
+renderer. CLI: `qgreetd [--windowed] [--render PATH] [--config PATH] [--once]`.
+Acceptance (all with `qgreet-fake-render`, in `crates/qgreetd/tests/`):
+- [ ] [S] normal run: Hello -> Config -> Play(serial 1) -> Ended -> Play(serial 2); history
+      file is written before each Play
+- [ ] [S] crash x1: restarts; crash x3 within 60 s: supervisor exits 0 and logs why
+- [ ] [S] hang (no heartbeat): killed within 5-6 s, counted as a failure
+- [ ] [S] never sends Hello: counted as failure after 5 s
+- [ ] [S] exit code 10: no restart, supervisor exits 0
+- [ ] [S] exit code 0 / `unlocked`: supervisor exits 0, no restart
+- [ ] [S] SIGTERM: sends Quit, waits <= 1 s, kills if needed, exits 0
+- [ ] [S] stale-serial events are ignored; `Failed` marks the file bad and picks the next
+- [ ] [S] config hot reload changes `videoDirectory` while running: next Play comes from the
+      new set
+- [ ] [S] on every exit path (unlock, quit, crash-loop fail-open, SIGTERM) `pending` is written before exit; at the next start the first `play` is the pending video and `--poster`/`--cache-dir` are passed only if the file exists
+- [ ] [S] `QGREET_DRY_VOLUME=1` run never executes `wpctl` (assert with a fake that fails
+      the test if invoked); with a fake `wpctl` and no dry-run, `Audio{enabled:true}` is
+      sent only after read-back matches; if it never matches, Audio is never enabled
+- [ ] [S] `READY=1` sent at first frame or after 5 s (use a fake notify socket)
+- [ ] [S] `maxLifetimeSec` elapsed -> `quit` sent, supervisor exits 0; `volume: null` -> `Audio{enabled:true}` right after Hello; dry-run -> audio never enabled
+- [ ] [S] source change while `playback: 0`: a new `play` from the new set is sent immediately
+- [ ] [S] full exit on unlock: after `unlocked`, the supervisor and every child it spawned (the whole process group) are gone within 1 s, exit code 0, nothing left running
+- [ ] [S] `cargo tree -p qgreetd` has no wayland/glutin/glow/mpv/cosmic crates
+
+## M3 - Renderer skeleton (`qgreet-render`)
+
+Deliverable: Wayland connection, layer-shell overlay on all/selected outputs (and
+`--windowed`), EGL context group, clear to the fallback gradient, hidden cursor,
+keyboard unlock, IPC `hello`/`heartbeat`/`firstFrame`/`unlocked`, clean exit 0,
+`EXIT_NO_RETRY` paths, `--features fault-injection` (`crash-after:Ns`, `hang`, `segv`,
+`bad-hello`). Add the renderer's C-linked dependencies to its `Cargo.toml` here.
+Acceptance:
+- [ ] [S] under headless compositor, `grim` screenshot shows the gradient at full output size
+- [ ] [S] Enter (injected with `wtype` or a tiny uinput/virtual-keyboard helper) -> exit 0
+- [ ] [S] `WAYLAND_DEBUG=1` log shows `wl_pointer.set_cursor` with a null surface after enter
+- [ ] [S] no layer-shell global -> exit code 10 and a clear log line
+- [ ] [S] standalone mode (no `--ipc-fd`) works with `--video`; no input capability for 5 s -> exit 0
+- [ ] [S] every injected fault is survived by `qgreetd` per the failure matrix
+- [ ] [S] first presented frame time logged; record it in `docs/PERF.md`
+
+## M4 - Video (libmpv)
+
+Deliverable: `video/` module per architecture section 5: one mpv handle, render context
+into a shared FBO texture, cover-fit draw per output, `play`/`started`/`ended`/`failed`,
+exact loop counts, gapless `next`, the dip transition, `audio` gate with a ramp, stall
+watchdog (no frame progress for 4 s while playing = `failed`), hwdec fallback.
+Acceptance:
+- [ ] [S] fixtures play; three screenshots 1 s apart differ; `ended` arrives exactly after
+      `loops` plays (test with `playback: 3` on a 3 s clip: total ~9 s +/- 0.5 s)
+- [ ] [S] corrupt and empty fixtures give `failed`, the supervisor skips them, playback
+      continues
+- [ ] [S] two outputs (headless compositor with two outputs): both show the same frame
+- [ ] [S] with the mpv audio output set to `null`, volume logic and the ramp are exercised
+- [ ] [S] poster: first run captures a poster (file appears, valid, 640 px wide) without a visible hitch (no frame over 33 ms around `started` in the frame log); second run starts with the poster on screen within 150 ms and dissolves into the live video; a deleted/corrupt poster silently falls back to the gradient
+- [ ] [U] hardware decode is active on the owner's GPU (`hwdec-current` logged as
+      `vaapi`/`nvdec`/...), CPU use meets the section 7 target
+- [ ] [U] zero-copy interop works (no `Failed to create texture` warnings); if not, record
+      the fallback used
+
+## M5 - Frosted-glass UI
+
+Deliverable: `ui/` + `gl/`: text atlas (cosmic-text), glass card per architecture section 5,
+bottom-right placement with margins scaled by output height, WELCOME label, large thin
+clock, date, avatar circle with initial, username, "Swipe up" hint with a bobbing chevron,
+entrance animation after first video frame (or 1.6 s), drag/spring/flick, unlock animation.
+Acceptance:
+- [ ] [S] over `d_checker`, the region inside the card has pixel variance at least 10x lower
+      than the same region without blur (script in `tests/`), and text pixels stay readable
+      (contrast ratio >= 4.5:1 against the local background for the clock)
+- [ ] [S] the video outside the card is bit-identical to the video without the UI (card
+      only affects its own rectangle plus shadow)
+- [ ] [S] screenshots committed to `docs/screens/` for: idle, mid-drag, after spring-back
+- [ ] [S] `blur:false` renders a translucent card without GL errors
+- [ ] [S] no GL errors (`glGetError`/debug callback) in a 2-minute run
+- [ ] [U] owner confirms the look is "smooth and elegant" on real hardware (this is the
+      owner's subjective gate; iterate on shader constants in one file `ui/theme.rs`)
+
+## M6 - Hardening and performance
+
+Deliverable: the failure matrix as tests, soak and perf measurements.
+Acceptance:
+- [ ] [S] every row of the failure matrix in section 8 has an automated test or a scripted
+      manual check recorded in `docs/FAILURES.md`
+- [ ] [S] 60-minute soak under headless compositor with 3 s clips and `playback: 1`: RSS
+      stable (growth < 5 %), no fd or thread growth, zero warnings after the first minute
+- [ ] [S] `cargo audit` / `cargo deny` clean
+- [ ] [S] startup trace (`RUST_LOG=trace` timestamps) shows renderer spawned <= 30 ms after
+      supervisor start
+- [ ] [U] the perceived-start target (poster on screen <= 150 ms) measured too; section 7 targets measured on the owner's hardware with `scripts/perf.sh`
+      (write it: samples CPU/RSS via `pidstat`/`/proc`, frame timing from mpv stats) and
+      recorded in `docs/PERF.md`
+
+## M7 - Packaging and real boot
+
+Deliverable: `nix build` works; module evaluates; unit ordering verified.
+Acceptance:
+- [ ] [S] `nix build .#default` succeeds; `result/bin/qgreetd` and `qgreet-render` exist and
+      are wrapped (`LD_LIBRARY_PATH`, `QGREET_RENDER`, `wpctl` on PATH)
+- [ ] [S] a NixOS VM test or `nixos-rebuild build-vm` configuration enables
+      `services.qgreet` and evaluates; `systemd-analyze verify` on the generated user unit
+- [ ] [U] on the owner's machine: autologin -> `niri-session` -> greeter appears first;
+      swipe and Enter both unlock; unlock exits 0 and the unit does not restart; killing
+      `qgreet-render` with `-SEGV` shows the greeter come back; killing it three times fast
+      lands on the desktop; volume equals the configured value at the first frame of audio
+- [ ] [U] confirm the real ordering of `niri.service`, `WAYLAND_DISPLAY` import and the unit;
+      adjust `After=`/`WantedBy=` in `nix/module.nix` if the greeter starts late
+- [ ] [U] after unlock, `pgrep -a qgreet` prints nothing, `systemctl --user status qgreet` shows inactive (dead) with status 0/SUCCESS, and `qgreet` memory is gone from `smem`/`ps` (no resident greeter, no restart)
+- [ ] [U] recovery path documented and tested: Ctrl+Alt+F2 -> login -> `systemctl --user
+      stop qgreet`
+
+## M8 - Release
+
+- [ ] [S] `README.md` (install, config, troubleshooting), `CHANGELOG.md` (0.3.0), docs
+      match the final code (protocol, config table, failure matrix)
+- [ ] [S] tag `v0.3.0` only after every [S] box above is ticked; list remaining [U] items in
+      the release notes
+
+---
+
+## Definition of done (every milestone)
+
+`just check` green; new behaviour has tests; docs updated in the same commit if behaviour or
+keys changed; no `TODO`/`todo!()` left in shipped paths; evidence for each ticked box.
+
+## Risks to watch (decide with evidence, record in `docs/DECISIONS.md`)
+
+1. **mpv render API + shared GL contexts across outputs.** Prototype early in M4 with two
+   outputs; fall back to one mpv handle per output (audio on primary) if needed.
+2. **Headless compositor may lack `wlr-layer-shell`.** Weston does not implement it; if the
+   M0 check confirms that, use sway or labwc in headless mode for layer-shell tests (add to
+   `flake.nix`) and keep `--windowed` runs on weston.
+3. **Niri overlay + exclusive keyboard behaviour** differs from other compositors; only the
+   owner's machine can confirm (M7).
+4. **PipeWire not ready at session start**; volume retry window of 60 s exists for this.
+5. **Zero-copy decode needs the right EGL/VAAPI plumbing** (`MPV_RENDER_PARAM_WL_DISPLAY`);
+   software decode fallback must remain acceptable for 1080p.
+6. **Version drift**: crate versions in `Cargo.toml` were verified on 2026-12-01; if an API
+   differs, adapt the code, not the architecture, and note it in `docs/DECISIONS.md`.
+
+## Open items for the owner (non-blocking, defaults chosen)
+
+- `volume` default is `null` (do nothing) rather than 30. Say if you want 30 by default.
+- Video change uses a short dip, not a crossfade (v1).
+- `repeat` from qLock's config is not supported.
+- Multi-monitor: all outputs show the same video, audio once.

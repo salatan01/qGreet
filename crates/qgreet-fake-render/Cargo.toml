@@ -1,0 +1,15 @@
+[package]
+name = "qgreet-fake-render"
+description = "Test double for qgreet-render (crash/hang/clean-exit scripted). Never packaged."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+qgreet-proto = { workspace = true }
+serde_json = { workspace = true }

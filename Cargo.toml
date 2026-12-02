@@ -1,0 +1,79 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/qgreet-proto",
+    "crates/qgreet-core",
+    "crates/qgreetd",
+    "crates/qgreet-render",
+    "crates/qgreet-fake-render",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+publish = false
+
+# Versions verified against crates.io on 2026-12-01. Crates add what they need
+# with `dep = { workspace = true }` in the milestone that introduces them.
+[workspace.dependencies]
+# internal
+qgreet-proto = { path = "crates/qgreet-proto" }
+qgreet-core = { path = "crates/qgreet-core" }
+# data / errors / logging (supervisor, core, proto: pure Rust only)
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter"] }
+tracing-journald = "0.3.2"
+fastrand = "2.5.0"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+# supervisor
+notify = "9.0.0"
+rustix = { version = "1.1.6", features = ["process", "fs", "net", "event"] }
+signal-hook = "0.4.6"
+sd-notify = "0.5.0"
+# renderer (M3+; these link or dlopen C libraries, never use them in qgreetd)
+smithay-client-toolkit = "0.21.1"
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+calloop = "0.14.5"
+calloop-wayland-source = "0.4.1"
+glutin = "0.32.3"
+glow = "0.18.0"
+libmpv2 = "7.0.1"
+cosmic-text = "0.19.0"
+bytemuck = "1.25.2"
+# dev
+tempfile = "3.27.0"
+proptest = "1.12.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "warn"
+indexing_slicing = "warn"
+let_underscore_must_use = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"    # catch_unwind in handlers; do NOT switch to abort without updating docs/ARCHITECTURE.md
+
+[profile.dev]
+debug = "line-tables-only"

@@ -1,0 +1,45 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+default:
+    @just --list
+
+# the gate every change must pass
+check: fmt-check lint test
+
+fmt:
+    cargo fmt --all
+fmt-check:
+    cargo fmt --all -- --check
+lint:
+    cargo clippy --workspace --all-targets -- -D warnings
+test:
+    cargo nextest run --workspace
+build:
+    cargo build --workspace --release
+
+# supply chain
+deny:
+    cargo deny check
+audit:
+    cargo audit
+
+# media + headless compositor
+fixtures:
+    scripts/fixtures.sh
+# run the renderer in a normal window inside a headless weston, screenshot after 4s
+shot name="t4": fixtures
+    scripts/headless.sh --shot shots/{{name}}.png --after 4 -- timeout 8 cargo run -q -p qgreet-render -- --windowed
+# run the whole thing (supervisor + renderer) windowed on the CURRENT desktop, volume untouched
+dev: fixtures
+    cargo run -q -p qgreetd -- --windowed
+
+# nix
+nix-check:
+    nix flake check --no-build
+nix-build:
+    nix build .#default
+
+# fail-open escape hatch if a dev run ever grabs the screen
+panic:
+    -pkill -f qgreet-render
+    -pkill -f qgreetd

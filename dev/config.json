@@ -1,0 +1,10 @@
+{
+  "videoDirectory": "./fixtures/videos",
+  "mode": "random",
+  "playback": 2,
+  "volume": 30,
+  "audio": false,
+  "unmuteOnStart": true,
+  "userName": "dev",
+  "logLevel": "debug"
+}

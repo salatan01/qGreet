@@ -1,0 +1,28 @@
+# build
+/target/
+**/*.rs.bk
+result
+result-*
+
+# direnv / nix
+.direnv/
+.envrc.local
+
+# dev sandbox (isolated state, screenshots, generated media, profiles)
+/.dev/
+/shots/
+/fixtures/videos/
+*.profraw
+perf.data*
+flamegraph.svg
+*.log
+
+# editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# secrets (never)
+.env
+*.pem
