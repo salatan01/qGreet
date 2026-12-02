@@ -35,7 +35,10 @@ Every message has `"type"`. Field names are camelCase. The Rust types live in `q
 
 `qgreet-render [--ipc-fd N] [--windowed] [--poster PATH] [--cache-dir DIR] [--video PATH]... [--loops N]`.
 `--poster` and `--cache-dir` are set by the supervisor (architecture 5b); `--video`/`--loops`
-are for standalone mode only.
+are for standalone mode only. `--no-ui` and `--no-blur` are dev/evidence flags, standalone
+only: they draw the video with no card (a no-UI baseline for pixel tests) and force
+`blur:false`; with `--ipc-fd` they are logged and ignored, because the supervisor's
+`config` owns the real values.
 
 ## Rules
 

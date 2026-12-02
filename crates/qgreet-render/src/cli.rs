@@ -20,6 +20,12 @@ pub struct Args {
     pub videos: Vec<PathBuf>,
     /// Loop count for standalone playback (0 = forever).
     pub loops: u32,
+    /// Dev/evidence only: draw the video with no card at all, so a test can
+    /// compare against the untouched video. Ignored with `--ipc-fd`.
+    pub no_ui: bool,
+    /// Dev/evidence only: standalone `blur:false` (the supervisor owns the real
+    /// value). Ignored with `--ipc-fd`.
+    pub no_blur: bool,
 }
 
 impl Args {
@@ -78,6 +84,14 @@ impl Args {
                     } else {
                         index += 1;
                     }
+                }
+                "--no-ui" => {
+                    args.no_ui = true;
+                    index += 1;
+                }
+                "--no-blur" => {
+                    args.no_blur = true;
+                    index += 1;
                 }
                 other => {
                     tracing::warn!(argument = other, "ignoring unknown argument");
@@ -147,6 +161,16 @@ mod tests {
         assert!(args.windowed);
         assert_eq!(args.loops, 0, "a non-numeric loop count keeps the default");
         assert!(args.videos.is_empty());
+    }
+
+    #[test]
+    fn the_dev_visual_flags_are_opt_in() {
+        let plain = parse(&["--video", "/a.mp4"]);
+        assert!(!plain.no_ui);
+        assert!(!plain.no_blur);
+        let dev = parse(&["--no-ui", "--no-blur"]);
+        assert!(dev.no_ui);
+        assert!(dev.no_blur);
     }
 
     #[test]

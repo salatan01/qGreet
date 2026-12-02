@@ -46,7 +46,7 @@ use qgreet_proto::{Monitors, RendererMsg, SupervisorMsg, exit, poster::Poster};
 
 use crate::cli;
 use crate::faults::{self, Fault};
-use crate::gl::{Frame, Gl, GlError, SurfaceGl, TextureRef};
+use crate::gl::{Frame, Gl, GlError, Scene, SurfaceGl, TextureRef};
 use crate::ipc::Ipc;
 use crate::video::{self, Video, VideoMsg};
 
@@ -191,6 +191,8 @@ pub(crate) struct State {
     keyboards: Vec<wl_keyboard::WlKeyboard>,
     pointers: Vec<wl_pointer::WlPointer>,
     windowed: bool,
+    /// Dev/evidence only (`--no-ui`): never build or draw the card scene.
+    dev_no_ui: bool,
     fault: Option<Fault>,
     start: Instant,
     first_frame_sent: bool,
@@ -380,7 +382,7 @@ impl Client {
             }
         };
 
-        let state = State {
+        let mut state = State {
             registry: RegistryState::new(&globals),
             outputs: OutputState::new(&globals, &qh),
             seats: SeatState::new(&globals, &qh),
@@ -394,6 +396,7 @@ impl Client {
             keyboards: Vec::new(),
             pointers: Vec::new(),
             windowed: args.windowed,
+            dev_no_ui: false,
             fault,
             start,
             first_frame_sent: false,
@@ -418,6 +421,25 @@ impl Client {
             touches: Vec::new(),
             standalone: None,
         };
+
+        // The dev visual flags exist only so the M5 evidence script can capture
+        // a no-UI baseline and the `blur:false` card. The supervisor owns the
+        // real config, so they are ignored (with a warning) in IPC mode.
+        if args.ipc_fd.is_none() {
+            state.dev_no_ui = args.no_ui;
+            state.card.blur &= !args.no_blur;
+            if args.no_ui || args.no_blur {
+                tracing::info!(
+                    no_ui = args.no_ui,
+                    no_blur = args.no_blur,
+                    "dev visual flags active"
+                );
+            }
+        } else if args.no_ui || args.no_blur {
+            tracing::warn!(
+                "--no-ui/--no-blur are standalone dev flags; ignoring them with --ipc-fd"
+            );
+        }
 
         Ok(Self {
             conn,
@@ -1114,20 +1136,20 @@ impl State {
         let elapsed = Instant::now()
             .saturating_duration_since(self.start)
             .as_secs_f64();
-        let visual = self.animation.visual(elapsed);
-        let scene = match self.gl.as_mut() {
-            Some(gl) => self
-                .card
-                .scene(gl, (width, height), 1.0, visual, chrono::Local::now()),
-            None => Default::default(),
-        };
-        // Fully transparent (before the entrance, after the unlock): draw the
-        // video alone, exactly as if there were no UI.
-        let scene = if self.animation.is_hidden(elapsed) {
-            None
-        } else {
-            Some(&scene)
-        };
+        // Fully transparent (before the entrance, after the unlock) or a dev
+        // `--no-ui` run: draw the video alone, exactly as if there were no UI.
+        let hidden = self.dev_no_ui || self.animation.is_hidden(elapsed);
+        let mut scene = Scene::default();
+        if !hidden && let Some(gl) = self.gl.as_mut() {
+            scene = self.card.scene(
+                gl,
+                (width, height),
+                1.0,
+                self.animation.visual(elapsed),
+                chrono::Local::now(),
+            );
+        }
+        let scene = if hidden { None } else { Some(&scene) };
 
         if let Some(pane) = self
             .panes
