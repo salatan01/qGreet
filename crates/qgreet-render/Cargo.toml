@@ -10,4 +10,23 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Faults injected by QGREET_FAULT; compiled out of the default/packaged build.
+fault-injection = []
+
 [dependencies]
+qgreet-proto = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+smithay-client-toolkit = { workspace = true }
+wayland-client = { workspace = true }
+wayland-protocols = { workspace = true }
+wayland-protocols-wlr = { workspace = true }
+calloop = { workspace = true }
+calloop-wayland-source = { workspace = true }
+glutin = { workspace = true }
+glow = { workspace = true }
+raw-window-handle = { workspace = true }

@@ -36,14 +36,17 @@ rustix = { version = "1.1.6", features = ["process", "fs", "net", "event"] }
 signal-hook = "0.4.6"
 sd-notify = "0.5.0"
 # renderer (M3+; these link or dlopen C libraries, never use them in qgreetd)
+# `system` makes wayland-client use libwayland so EGL can be handed the real
+# `wl_display`/`wl_surface` pointers (the pure-Rust backend hides them).
 smithay-client-toolkit = "0.21.1"
-wayland-client = "0.31.15"
+wayland-client = { version = "0.31.15", features = ["system"] }
 wayland-protocols = { version = "0.32.13", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 calloop = "0.14.5"
 calloop-wayland-source = "0.4.1"
 glutin = "0.32.3"
 glow = "0.18.0"
+raw-window-handle = "0.6.2"
 libmpv2 = "7.0.1"
 cosmic-text = "0.19.0"
 bytemuck = "1.25.2"
