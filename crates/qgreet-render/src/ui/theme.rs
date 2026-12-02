@@ -54,6 +54,9 @@ pub const AVATAR_RING: Rgba = Rgba::new(1.0, 1.0, 1.0, 0.30);
 /// Linear white veil over the top of the card, fading to nothing by 30 %.
 pub const VEIL_ALPHA: f32 = 0.10;
 pub const VEIL_HEIGHT: f32 = 0.30;
+/// Saturation and brightness lift applied to the blurred pixels.
+pub const GLASS_SATURATION: f32 = 1.18;
+pub const GLASS_BRIGHTNESS: f32 = 1.06;
 
 /// An sRGB colour with straight alpha, all components 0..=1.
 #[derive(Debug, Clone, Copy, PartialEq)]

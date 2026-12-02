@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Local};
 use cosmic_text::Weight;
 
-use crate::gl::{Gl, Quad, Scene, ShapeDraw, TextDraw};
+use crate::gl::{Gl, GlassDraw, Quad, Scene, ShapeDraw, TextDraw};
 use crate::ui::text::TextShaper;
 use crate::ui::theme::{
     self, AVATAR_FILL, AVATAR_RING, BORDER, Layout, SHADOW_COLOR, TEXT_MUTED, TEXT_PRIMARY,
@@ -174,14 +174,27 @@ impl Card {
             radius,
         );
         shadow_draw.softness = shadow;
-        scene.shapes.push(shadow_draw);
+        scene.shadow = Some(shadow_draw);
 
-        let mut glass = ShapeDraw::fill(Quad::rect(x, y, width, height), theme::TINT, radius);
-        glass.border = scale.max(1.0);
-        glass.border_color = BORDER;
-        glass.veil_alpha = theme::VEIL_ALPHA;
-        glass.veil_height = theme::VEIL_HEIGHT * height;
-        scene.shapes.push(glass);
+        let quad = Quad::rect(x, y, width, height);
+        if self.blur {
+            scene.glass = Some(GlassDraw {
+                quad,
+                radius,
+                tint: theme::TINT,
+                border: scale.max(1.0),
+                border_color: BORDER,
+                veil_alpha: theme::VEIL_ALPHA,
+                veil_height: theme::VEIL_HEIGHT * height,
+            });
+        } else {
+            let mut glass = ShapeDraw::fill(quad, theme::TINT, radius);
+            glass.border = scale.max(1.0);
+            glass.border_color = BORDER;
+            glass.veil_alpha = theme::VEIL_ALPHA;
+            glass.veil_height = theme::VEIL_HEIGHT * height;
+            scene.shapes.push(glass);
+        }
 
         // A short bright line inside the top edge reads as glass thickness.
         let highlight_width = width * 0.5;

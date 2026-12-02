@@ -167,6 +167,8 @@ impl Gl {
         let texture_program = build_texture(&gl, api)?;
         let ui_shape_program = build_ui_shape(&gl, api)?;
         let ui_text_program = build_ui_text(&gl, api)?;
+        let glass_program = build_glass(&gl, api)?;
+        let blur_program = build_blur(&gl, api)?;
         // SAFETY: the context is current and all programs are linked.
         let (gradient_alpha, texture_tex, texture_uv, texture_alpha) = unsafe {
             (
@@ -180,6 +182,10 @@ impl Gl {
         let shape_uniforms = unsafe { ShapeUniforms::load(&gl, ui_shape_program) };
         // SAFETY: as above.
         let ui_text_uniforms = unsafe { TextUniforms::load(&gl, ui_text_program) };
+        // SAFETY: as above.
+        let glass_uniforms = unsafe { GlassUniforms::load(&gl, glass_program) };
+        // SAFETY: as above.
+        let blur_uniforms = unsafe { BlurUniforms::load(&gl, blur_program) };
         let not_current = current.make_not_current()?;
 
         Ok(SurfaceGl {
@@ -190,6 +196,8 @@ impl Gl {
             texture_program,
             ui_shape_program,
             ui_text_program,
+            glass_program,
+            blur_program,
             vao,
             gradient_alpha,
             texture_tex,
@@ -197,6 +205,10 @@ impl Gl {
             texture_alpha,
             shape_uniforms,
             ui_text_uniforms,
+            glass_uniforms,
+            blur_uniforms,
+            glass: None,
+            glass_failed: false,
             width,
             height,
         })
@@ -649,6 +661,40 @@ unsafe fn create_rgba_texture(
     }
 }
 
+unsafe fn create_glass_level(
+    gl: &glow::Context,
+    width: u32,
+    height: u32,
+) -> Result<GlassLevel, GlError> {
+    let (width, height) = nonzero_size(width, height)?;
+    // SAFETY: guaranteed by the caller; the context is current.
+    unsafe {
+        let texture = create_rgba_texture(gl, width.get(), height.get(), None)?;
+        let fbo = gl.create_framebuffer().map_err(GlError::Gl)?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(texture),
+            0,
+        );
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            return Err(GlError::Gl(format!(
+                "glass FBO is incomplete (status {status:#x})"
+            )));
+        }
+        Ok(GlassLevel {
+            fbo,
+            texture,
+            width: width.get(),
+            height: height.get(),
+        })
+    }
+}
+
 fn nonzero_size(width: u32, height: u32) -> Result<(NonZeroU32, NonZeroU32), GlError> {
     let width = NonZeroU32::new(width.max(1)).ok_or(GlError::NoConfig)?;
     let height = NonZeroU32::new(height.max(1)).ok_or(GlError::NoConfig)?;
@@ -890,6 +936,126 @@ fn build_ui_text(gl: &glow::Context, api: Api) -> Result<glow::Program, GlError>
     Ok(program)
 }
 
+// --- Glass (dual-Kawase blur + composite) --------------------------------------
+//
+// The card region of the shared video texture is copied at half size into
+// `level[0]`, blurred by alternating down/up passes (each halving the
+// resolution), then composited with the rounded-rect mask, tint, veil, border
+// and a saturation/brightness lift. Nothing outside the card quad is touched.
+
+const GLASS_VERTEX_BODY: &str = r"
+out vec2 v_local;
+out vec2 v_uv;
+uniform vec2 u_viewport;
+uniform vec2 u_center;
+uniform vec2 u_quad;
+uniform float u_rotation;
+void main() {
+    vec2 verts[6] = vec2[6](
+        vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0),
+        vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(1.0, 1.0));
+    vec2 corner = verts[gl_VertexID];
+    vec2 local = corner * u_quad;
+    float c = cos(u_rotation);
+    float s = sin(u_rotation);
+    vec2 p = vec2(local.x * c - local.y * s, local.x * s + local.y * c);
+    gl_Position = vec4((u_center + p) / u_viewport * 2.0 - 1.0, 0.0, 1.0);
+    v_local = local;
+    // Blur targets are filled bottom-up (full-screen triangle), so v = 0 is the
+    // bottom of the region: no flip here, unlike the top-row-first text bitmaps.
+    v_uv = vec2(corner.x * 0.5 + 0.5, corner.y * 0.5 + 0.5);
+}
+";
+
+const GLASS_FRAGMENT_BODY: &str = r"
+in vec2 v_local;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec4 u_tint;
+uniform vec2 u_half;
+uniform float u_radius;
+uniform float u_border;
+uniform vec4 u_border_color;
+uniform float u_veil_alpha;
+uniform float u_veil_height;
+uniform float u_saturation;
+uniform float u_brightness;
+float sd_round_box(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - r;
+}
+void main() {
+    vec3 color = texture(u_tex, v_uv).rgb;
+    float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    color = mix(vec3(luma), color, u_saturation) * u_brightness;
+    color = mix(color, u_tint.rgb, u_tint.a);
+    float d = sd_round_box(v_local, u_half, u_radius);
+    float mask = 1.0 - smoothstep(-1.0, 1.0, d);
+    float border_a = 0.0;
+    if (u_border > 0.0) {
+        border_a = mask * smoothstep(-u_border - 1.0, -u_border + 1.0, d);
+    }
+    color = mix(color, u_border_color.rgb, border_a * u_border_color.a);
+    float t = clamp((u_half.y - v_local.y) / (2.0 * u_half.y), 0.0, 1.0);
+    float veil = u_veil_alpha * (1.0 - smoothstep(0.0, u_veil_height, t));
+    color = mix(color, vec3(1.0), veil);
+    frag_color = vec4(color, mask);
+}
+";
+
+const BLUR_FRAGMENT_BODY: &str = r"
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec2 u_texel;
+void main() {
+    vec4 sum = texture(u_tex, v_uv) * 4.0;
+    sum += texture(u_tex, v_uv + vec2(u_texel.x, 0.0)) * 2.0;
+    sum += texture(u_tex, v_uv - vec2(u_texel.x, 0.0)) * 2.0;
+    sum += texture(u_tex, v_uv + vec2(0.0, u_texel.y)) * 2.0;
+    sum += texture(u_tex, v_uv - vec2(0.0, u_texel.y)) * 2.0;
+    sum += texture(u_tex, v_uv + u_texel);
+    sum += texture(u_tex, v_uv - u_texel);
+    sum += texture(u_tex, v_uv + vec2(u_texel.x, -u_texel.y));
+    sum += texture(u_tex, v_uv + vec2(-u_texel.x, u_texel.y));
+    frag_color = sum / 16.0;
+}
+";
+
+fn glass_vertex_source(api: Api) -> String {
+    let header = match api {
+        Api::Gles => "#version 300 es\n",
+        Api::Gl => "#version 330 core\n",
+    };
+    format!("{header}{GLASS_VERTEX_BODY}")
+}
+
+fn glass_fragment_source(api: Api) -> String {
+    let header = match api {
+        Api::Gles => "#version 300 es\nprecision highp float;\n",
+        Api::Gl => "#version 330 core\n",
+    };
+    format!("{header}out vec4 frag_color;\n{GLASS_FRAGMENT_BODY}")
+}
+
+fn blur_fragment_source(api: Api) -> String {
+    let header = match api {
+        Api::Gles => "#version 300 es\nprecision highp float;\n",
+        Api::Gl => "#version 330 core\n",
+    };
+    format!("{header}out vec4 frag_color;\n{BLUR_FRAGMENT_BODY}")
+}
+
+fn build_glass(gl: &glow::Context, api: Api) -> Result<glow::Program, GlError> {
+    let (program, _vao) =
+        build_program_with(gl, &glass_vertex_source(api), &glass_fragment_source(api))?;
+    Ok(program)
+}
+
+fn build_blur(gl: &glow::Context, api: Api) -> Result<glow::Program, GlError> {
+    let (program, _vao) = build_program_with(gl, &vertex_source(api), &blur_fragment_source(api))?;
+    Ok(program)
+}
+
 fn build_program(
     gl: &glow::Context,
     api: Api,
@@ -965,7 +1131,7 @@ impl Quad {
     }
 }
 
-/// One rounded-box/quad draw for the glass card, avatar, shadow or chevron.
+/// One rounded-box/quad draw for the card, avatar, shadow or chevron.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ShapeDraw {
     pub quad: Quad,
@@ -993,6 +1159,32 @@ impl ShapeDraw {
     }
 }
 
+/// The blurred card surface: sampled from the video behind it and masked to the
+/// rounded rectangle.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GlassDraw {
+    pub quad: Quad,
+    pub radius: f32,
+    pub tint: theme::Rgba,
+    pub border: f32,
+    pub border_color: theme::Rgba,
+    pub veil_alpha: f32,
+    pub veil_height: f32,
+}
+
+impl GlassDraw {
+    /// The tint-only fallback when there is no video to blur (`blur: false` or
+    /// the first frame before the video exists).
+    pub(crate) fn fallback(self) -> ShapeDraw {
+        let mut shape = ShapeDraw::fill(self.quad, self.tint, self.radius);
+        shape.border = self.border;
+        shape.border_color = self.border_color;
+        shape.veil_alpha = self.veil_alpha;
+        shape.veil_height = self.veil_height;
+        shape
+    }
+}
+
 /// One textured-quad draw for a text run.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TextDraw {
@@ -1004,6 +1196,11 @@ pub(crate) struct TextDraw {
 /// Everything the UI pass draws over the video, in device pixels.
 #[derive(Debug, Default)]
 pub(crate) struct Scene {
+    /// The soft shadow, drawn before the glass so the card sits in it.
+    pub shadow: Option<ShapeDraw>,
+    /// The blurred glass card, if `blur` is on.
+    pub glass: Option<GlassDraw>,
+    /// Highlight, avatar, chevron and (for `blur: false`) the tinted card.
     pub shapes: Vec<ShapeDraw>,
     pub texts: Vec<TextDraw>,
 }
@@ -1093,6 +1290,76 @@ impl TextUniforms {
     }
 }
 
+struct GlassUniforms {
+    common: UiUniforms,
+    texture: Option<glow::UniformLocation>,
+    tint: Option<glow::UniformLocation>,
+    half: Option<glow::UniformLocation>,
+    radius: Option<glow::UniformLocation>,
+    border: Option<glow::UniformLocation>,
+    border_color: Option<glow::UniformLocation>,
+    veil_alpha: Option<glow::UniformLocation>,
+    veil_height: Option<glow::UniformLocation>,
+    saturation: Option<glow::UniformLocation>,
+    brightness: Option<glow::UniformLocation>,
+}
+
+impl GlassUniforms {
+    /// SAFETY: `program` is linked on a current context.
+    unsafe fn load(gl: &glow::Context, program: glow::Program) -> Self {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            Self {
+                common: UiUniforms::load(gl, program),
+                texture: gl.get_uniform_location(program, "u_tex"),
+                tint: gl.get_uniform_location(program, "u_tint"),
+                half: gl.get_uniform_location(program, "u_half"),
+                radius: gl.get_uniform_location(program, "u_radius"),
+                border: gl.get_uniform_location(program, "u_border"),
+                border_color: gl.get_uniform_location(program, "u_border_color"),
+                veil_alpha: gl.get_uniform_location(program, "u_veil_alpha"),
+                veil_height: gl.get_uniform_location(program, "u_veil_height"),
+                saturation: gl.get_uniform_location(program, "u_saturation"),
+                brightness: gl.get_uniform_location(program, "u_brightness"),
+            }
+        }
+    }
+}
+
+struct BlurUniforms {
+    texture: Option<glow::UniformLocation>,
+    texel: Option<glow::UniformLocation>,
+}
+
+impl BlurUniforms {
+    /// SAFETY: `program` is linked on a current context.
+    unsafe fn load(gl: &glow::Context, program: glow::Program) -> Self {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            Self {
+                texture: gl.get_uniform_location(program, "u_tex"),
+                texel: gl.get_uniform_location(program, "u_texel"),
+            }
+        }
+    }
+}
+
+/// One blur level: a colour render target and its texture.
+struct GlassLevel {
+    fbo: glow::Framebuffer,
+    texture: glow::Texture,
+    width: u32,
+    height: u32,
+}
+
+/// The down/up chain for one output. `levels[0]` is the half-size copy and the
+/// composite source; each following level is half the previous size.
+struct GlassTargets {
+    width: u32,
+    height: u32,
+    levels: Vec<GlassLevel>,
+}
+
 /// One EGL surface + context for one output (or the dev window).
 pub(crate) struct SurfaceGl {
     surface: GlutinSurface<WindowSurface>,
@@ -1103,6 +1370,8 @@ pub(crate) struct SurfaceGl {
     texture_program: glow::Program,
     ui_shape_program: glow::Program,
     ui_text_program: glow::Program,
+    glass_program: glow::Program,
+    blur_program: glow::Program,
     vao: glow::VertexArray,
     gradient_alpha: Option<glow::UniformLocation>,
     texture_tex: Option<glow::UniformLocation>,
@@ -1110,6 +1379,14 @@ pub(crate) struct SurfaceGl {
     texture_alpha: Option<glow::UniformLocation>,
     shape_uniforms: ShapeUniforms,
     ui_text_uniforms: TextUniforms,
+    glass_uniforms: GlassUniforms,
+    blur_uniforms: BlurUniforms,
+    /// The per-output down/up chain; allocated on the first blurred frame and
+    /// rebuilt if the card size changes.
+    glass: Option<GlassTargets>,
+    /// A failed allocation is logged once and the tint fallback is used from
+    /// then on: a blur problem must never take the greeter down.
+    glass_failed: bool,
     width: NonZeroU32,
     height: NonZeroU32,
 }
@@ -1174,8 +1451,9 @@ impl SurfaceGl {
         swapped
     }
 
-    fn draw_current(&self, frame: &Frame, scene: Option<&Scene>) {
+    fn draw_current(&mut self, frame: &Frame, scene: Option<&Scene>) {
         let output_aspect = self.width.get() as f32 / self.height.get() as f32;
+        let viewport = [self.width.get() as f32, self.height.get() as f32];
         // SAFETY: this context is current on this thread and owns
         // `program`/`texture_program`/`vao`; the texture names belong to the
         // share group this context was created with.
@@ -1206,7 +1484,22 @@ impl SurfaceGl {
                 self.draw_gradient(frame.dip_alpha);
             }
             if let Some(scene) = scene {
-                self.draw_scene(scene);
+                if let Some(shadow) = &scene.shadow {
+                    self.draw_shape(shadow, viewport);
+                }
+                if let Some(glass) = &scene.glass {
+                    let blurred = frame
+                        .video
+                        .filter(|_| frame.video_alpha > 0.0)
+                        .is_some_and(|video| self.draw_glass(glass, video, output_aspect));
+                    if !blurred {
+                        self.draw_shape(&glass.fallback(), viewport);
+                    }
+                }
+                for shape in &scene.shapes {
+                    self.draw_shape(shape, viewport);
+                }
+                self.draw_texts(&scene.texts, viewport);
             }
 
             self.gl.bind_vertex_array(None);
@@ -1215,71 +1508,284 @@ impl SurfaceGl {
     }
 
     /// SAFETY: the context is current and `vao` is bound.
-    unsafe fn draw_scene(&self, scene: &Scene) {
-        let viewport = [self.width.get() as f32, self.height.get() as f32];
-        // SAFETY: guaranteed by the caller; all programs/VAO belong to this
-        // context and the text textures to the share group.
+    unsafe fn draw_shape(&self, shape: &ShapeDraw, viewport: [f32; 2]) {
+        // SAFETY: guaranteed by the caller; the shape program belongs to this
+        // context.
         unsafe {
-            if !scene.shapes.is_empty() {
-                self.gl.use_program(Some(self.ui_shape_program));
-                for shape in &scene.shapes {
-                    self.shape_uniforms
-                        .common
-                        .set(&self.gl, viewport, &shape.quad);
-                    self.gl.uniform_4_f32(
-                        self.shape_uniforms.color.as_ref(),
-                        shape.color.r,
-                        shape.color.g,
-                        shape.color.b,
-                        shape.color.a,
-                    );
-                    self.gl.uniform_2_f32(
-                        self.shape_uniforms.half.as_ref(),
-                        shape.quad.half[0],
-                        shape.quad.half[1],
-                    );
-                    self.gl
-                        .uniform_1_f32(self.shape_uniforms.radius.as_ref(), shape.radius);
-                    self.gl
-                        .uniform_1_f32(self.shape_uniforms.border.as_ref(), shape.border);
-                    self.gl.uniform_4_f32(
-                        self.shape_uniforms.border_color.as_ref(),
-                        shape.border_color.r,
-                        shape.border_color.g,
-                        shape.border_color.b,
-                        shape.border_color.a,
-                    );
-                    self.gl
-                        .uniform_1_f32(self.shape_uniforms.softness.as_ref(), shape.softness);
-                    self.gl
-                        .uniform_1_f32(self.shape_uniforms.veil_alpha.as_ref(), shape.veil_alpha);
-                    self.gl
-                        .uniform_1_f32(self.shape_uniforms.veil_height.as_ref(), shape.veil_height);
-                    self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
-                }
+            self.gl.use_program(Some(self.ui_shape_program));
+            self.shape_uniforms
+                .common
+                .set(&self.gl, viewport, &shape.quad);
+            self.gl.uniform_4_f32(
+                self.shape_uniforms.color.as_ref(),
+                shape.color.r,
+                shape.color.g,
+                shape.color.b,
+                shape.color.a,
+            );
+            self.gl.uniform_2_f32(
+                self.shape_uniforms.half.as_ref(),
+                shape.quad.half[0],
+                shape.quad.half[1],
+            );
+            self.gl
+                .uniform_1_f32(self.shape_uniforms.radius.as_ref(), shape.radius);
+            self.gl
+                .uniform_1_f32(self.shape_uniforms.border.as_ref(), shape.border);
+            self.gl.uniform_4_f32(
+                self.shape_uniforms.border_color.as_ref(),
+                shape.border_color.r,
+                shape.border_color.g,
+                shape.border_color.b,
+                shape.border_color.a,
+            );
+            self.gl
+                .uniform_1_f32(self.shape_uniforms.softness.as_ref(), shape.softness);
+            self.gl
+                .uniform_1_f32(self.shape_uniforms.veil_alpha.as_ref(), shape.veil_alpha);
+            self.gl
+                .uniform_1_f32(self.shape_uniforms.veil_height.as_ref(), shape.veil_height);
+            self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
+        }
+    }
+
+    /// SAFETY: the context is current and `vao` is bound.
+    unsafe fn draw_texts(&self, texts: &[TextDraw], viewport: [f32; 2]) {
+        if texts.is_empty() {
+            return;
+        }
+        // SAFETY: guaranteed by the caller; the text particles live in the
+        // share group.
+        unsafe {
+            self.gl.use_program(Some(self.ui_text_program));
+            self.gl.active_texture(glow::TEXTURE0);
+            self.gl
+                .uniform_1_i32(self.ui_text_uniforms.texture.as_ref(), 0);
+            for text in texts {
+                self.ui_text_uniforms
+                    .common
+                    .set(&self.gl, viewport, &text.quad);
+                self.gl.uniform_4_f32(
+                    self.ui_text_uniforms.color.as_ref(),
+                    text.color.r,
+                    text.color.g,
+                    text.color.b,
+                    text.color.a,
+                );
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(text.texture));
+                self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
             }
-            if !scene.texts.is_empty() {
-                self.gl.use_program(Some(self.ui_text_program));
-                self.gl.active_texture(glow::TEXTURE0);
+            self.gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+    }
+
+    /// Copy the card region of the video, blur it through the dual-Kawase
+    /// chain and composite it. Returns false (caller falls back to the tint)
+    /// when the targets cannot be allocated.
+    ///
+    /// SAFETY: the context is current and `vao` is bound.
+    unsafe fn draw_glass(
+        &mut self,
+        glass: &GlassDraw,
+        video: TextureRef,
+        output_aspect: f32,
+    ) -> bool {
+        let level_width = (glass.quad.quad[0].round() as u32).max(1);
+        let level_height = (glass.quad.quad[1].round() as u32).max(1);
+        if let Err(error) = self.ensure_glass(level_width, level_height) {
+            if !self.glass_failed {
+                tracing::warn!(%error, "cannot allocate the blur targets; using the tint");
+                self.glass_failed = true;
+            }
+            return false;
+        }
+        let Some(targets) = self.glass.as_ref() else {
+            return false;
+        };
+        let output = [self.width.get() as f32, self.height.get() as f32];
+        let region = [
+            glass.quad.center[0] - glass.quad.quad[0],
+            glass.quad.center[1] - glass.quad.quad[1],
+            glass.quad.quad[0] * 2.0,
+            glass.quad.quad[1] * 2.0,
+        ];
+        let uv = crate::video::cover_uv(video.aspect, output_aspect);
+        // Map the target's [0,1] UV to the video UV behind the card region.
+        let source = [
+            uv[0] * region[2] / output[0],
+            uv[1] * region[3] / output[1],
+            uv[0] * region[0] / output[0] + uv[2],
+            uv[1] * region[1] / output[1] + uv[3],
+        ];
+
+        // SAFETY: guaranteed by the caller. Every target was created complete.
+        unsafe {
+            self.gl.disable(glow::BLEND);
+
+            // Copy the region into level 0 at half resolution.
+            let Some(first) = targets.levels.first() else {
+                return false;
+            };
+            let (first_fbo, first_width, first_height) = (first.fbo, first.width, first.height);
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(first_fbo));
+            self.gl
+                .viewport(0, 0, first_width as i32, first_height as i32);
+            self.gl.use_program(Some(self.texture_program));
+            self.gl.active_texture(glow::TEXTURE0);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(video.texture));
+            self.gl.uniform_1_i32(self.texture_tex.as_ref(), 0);
+            self.gl.uniform_4_f32(
+                self.texture_uv.as_ref(),
+                source[0],
+                source[1],
+                source[2],
+                source[3],
+            );
+            self.gl.uniform_1_f32(self.texture_alpha.as_ref(), 1.0);
+            self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+
+            // Down: each level is the filtered previous one at half size.
+            self.gl.use_program(Some(self.blur_program));
+            self.gl.active_texture(glow::TEXTURE0);
+            for index in 1..targets.levels.len() {
+                let (Some(previous), Some(target)) = (
+                    targets.levels.get(index.saturating_sub(1)),
+                    targets.levels.get(index),
+                ) else {
+                    continue;
+                };
                 self.gl
-                    .uniform_1_i32(self.ui_text_uniforms.texture.as_ref(), 0);
-                for text in &scene.texts {
-                    self.ui_text_uniforms
-                        .common
-                        .set(&self.gl, viewport, &text.quad);
-                    self.gl.uniform_4_f32(
-                        self.ui_text_uniforms.color.as_ref(),
-                        text.color.r,
-                        text.color.g,
-                        text.color.b,
-                        text.color.a,
-                    );
-                    self.gl.bind_texture(glow::TEXTURE_2D, Some(text.texture));
-                    self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                    .bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
+                self.gl
+                    .viewport(0, 0, target.width as i32, target.height as i32);
+                self.gl
+                    .bind_texture(glow::TEXTURE_2D, Some(previous.texture));
+                self.gl
+                    .uniform_1_i32(self.blur_uniforms.texture.as_ref(), 0);
+                self.gl.uniform_2_f32(
+                    self.blur_uniforms.texel.as_ref(),
+                    1.0 / previous.width as f32,
+                    1.0 / previous.height as f32,
+                );
+                self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            }
+
+            // Up: add each smaller level back onto the next larger one.
+            self.gl.enable(glow::BLEND);
+            self.gl.blend_func(glow::ONE, glow::ONE);
+            for index in (0..targets.levels.len().saturating_sub(1)).rev() {
+                let (Some(source), Some(target)) = (
+                    targets.levels.get(index.saturating_add(1)),
+                    targets.levels.get(index),
+                ) else {
+                    continue;
+                };
+                self.gl
+                    .bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
+                self.gl
+                    .viewport(0, 0, target.width as i32, target.height as i32);
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(source.texture));
+                self.gl
+                    .uniform_1_i32(self.blur_uniforms.texture.as_ref(), 0);
+                self.gl.uniform_2_f32(
+                    self.blur_uniforms.texel.as_ref(),
+                    1.0 / source.width as f32,
+                    1.0 / source.height as f32,
+                );
+                self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            }
+            self.gl
+                .blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+
+            // Composite the blurred level 0 through the rounded-rect mask.
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl
+                .viewport(0, 0, self.width.get() as i32, self.height.get() as i32);
+            self.gl.use_program(Some(self.glass_program));
+            self.gl.active_texture(glow::TEXTURE0);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(first.texture));
+            self.gl
+                .uniform_1_i32(self.glass_uniforms.texture.as_ref(), 0);
+            self.glass_uniforms
+                .common
+                .set(&self.gl, output, &glass.quad);
+            self.gl.uniform_4_f32(
+                self.glass_uniforms.tint.as_ref(),
+                glass.tint.r,
+                glass.tint.g,
+                glass.tint.b,
+                glass.tint.a,
+            );
+            self.gl.uniform_2_f32(
+                self.glass_uniforms.half.as_ref(),
+                glass.quad.half[0],
+                glass.quad.half[1],
+            );
+            self.gl
+                .uniform_1_f32(self.glass_uniforms.radius.as_ref(), glass.radius);
+            self.gl
+                .uniform_1_f32(self.glass_uniforms.border.as_ref(), glass.border);
+            self.gl.uniform_4_f32(
+                self.glass_uniforms.border_color.as_ref(),
+                glass.border_color.r,
+                glass.border_color.g,
+                glass.border_color.b,
+                glass.border_color.a,
+            );
+            self.gl
+                .uniform_1_f32(self.glass_uniforms.veil_alpha.as_ref(), glass.veil_alpha);
+            self.gl
+                .uniform_1_f32(self.glass_uniforms.veil_height.as_ref(), glass.veil_height);
+            self.gl.uniform_1_f32(
+                self.glass_uniforms.saturation.as_ref(),
+                theme::GLASS_SATURATION,
+            );
+            self.gl.uniform_1_f32(
+                self.glass_uniforms.brightness.as_ref(),
+                theme::GLASS_BRIGHTNESS,
+            );
+            self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            self.gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        true
+    }
+
+    /// Allocate (or reuse) the blur chain for one card size.
+    fn ensure_glass(&mut self, width: u32, height: u32) -> Result<(), GlError> {
+        let (width, height) = (width.max(1), height.max(1));
+        if self
+            .glass
+            .as_ref()
+            .is_some_and(|targets| targets.width == width && targets.height == height)
+        {
+            return Ok(());
+        }
+        if let Some(old) = self.glass.take() {
+            // SAFETY: the context is current and owns every target.
+            unsafe {
+                for level in old.levels {
+                    self.gl.delete_framebuffer(level.fbo);
+                    self.gl.delete_texture(level.texture);
                 }
-                self.gl.bind_texture(glow::TEXTURE_2D, None);
             }
         }
+        let mut levels = Vec::new();
+        let (mut level_width, mut level_height) = (width, height);
+        for _ in 0..4 {
+            // SAFETY: the context is current.
+            levels.push(unsafe { create_glass_level(&self.gl, level_width, level_height)? });
+            if level_width <= 1 && level_height <= 1 {
+                break;
+            }
+            level_width = (level_width / 2).max(1);
+            level_height = (level_height / 2).max(1);
+        }
+        self.glass = Some(GlassTargets {
+            width,
+            height,
+            levels,
+        });
+        Ok(())
     }
 
     /// SAFETY: the context is current and `vao` is bound.
