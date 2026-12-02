@@ -6,6 +6,7 @@
 
 use std::num::NonZeroU32;
 
+use crate::ui::theme;
 use glow::HasContext;
 use glutin::config::{Config, ConfigTemplateBuilder};
 use glutin::context::{ContextApi, ContextAttributesBuilder, NotCurrentContext, Version};
@@ -164,7 +165,9 @@ impl Gl {
         };
         let (program, vao) = build_gradient(&gl, api)?;
         let texture_program = build_texture(&gl, api)?;
-        // SAFETY: the context is current and both programs are linked.
+        let ui_shape_program = build_ui_shape(&gl, api)?;
+        let ui_text_program = build_ui_text(&gl, api)?;
+        // SAFETY: the context is current and all programs are linked.
         let (gradient_alpha, texture_tex, texture_uv, texture_alpha) = unsafe {
             (
                 gl.get_uniform_location(program, "u_alpha"),
@@ -173,6 +176,10 @@ impl Gl {
                 gl.get_uniform_location(texture_program, "u_alpha"),
             )
         };
+        // SAFETY: as above.
+        let shape_uniforms = unsafe { ShapeUniforms::load(&gl, ui_shape_program) };
+        // SAFETY: as above.
+        let ui_text_uniforms = unsafe { TextUniforms::load(&gl, ui_text_program) };
         let not_current = current.make_not_current()?;
 
         Ok(SurfaceGl {
@@ -181,11 +188,15 @@ impl Gl {
             gl,
             program,
             texture_program,
+            ui_shape_program,
+            ui_text_program,
             vao,
             gradient_alpha,
             texture_tex,
             texture_uv,
             texture_alpha,
+            shape_uniforms,
+            ui_text_uniforms,
             width,
             height,
         })
@@ -259,6 +270,77 @@ impl Gl {
             // w*h*4 bytes (checked by the poster decoder).
             unsafe { create_rgba_texture(gl, width.get(), height.get(), Some(&bottom_up)) }
         })?
+    }
+
+    /// Upload an 8-bit coverage bitmap (top row first) as a shared R8 texture.
+    /// `UNPACK_ALIGNMENT` is 1 because a run width is rarely a multiple of 4.
+    pub(crate) fn upload_alpha(
+        &mut self,
+        width: u32,
+        height: u32,
+        data: &[u8],
+    ) -> Result<glow::Texture, GlError> {
+        let (width, height) = nonzero_size(width, height)?;
+        let length = width.get() as usize * height.get() as usize;
+        let Some(pixels) = data.get(..length) else {
+            return Err(GlError::Gl(format!(
+                "text bitmap is {} bytes, expected {length}",
+                data.len()
+            )));
+        };
+        self.with_share_current(|gl| {
+            // SAFETY: the share context is current and `data` has at least
+            // `width * height` bytes.
+            unsafe {
+                let texture = gl.create_texture().map_err(GlError::Gl)?;
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::LINEAR as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MAG_FILTER,
+                    glow::LINEAR as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_WRAP_S,
+                    glow::CLAMP_TO_EDGE as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_WRAP_T,
+                    glow::CLAMP_TO_EDGE as i32,
+                );
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::R8 as i32,
+                    width.get() as i32,
+                    height.get() as i32,
+                    0,
+                    glow::RED,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(pixels)),
+                );
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                Ok(texture)
+            }
+        })?
+    }
+
+    /// Delete a shared texture (a text run the card no longer shows).
+    pub(crate) fn delete_texture(&mut self, texture: glow::Texture) {
+        if let Err(error) = self.with_share_current(|gl| {
+            // SAFETY: the share context is current and owns the texture.
+            unsafe { gl.delete_texture(texture) };
+        }) {
+            tracing::debug!(%error, "cannot delete a text texture");
+        }
     }
 
     /// Create an offscreen RGBA8 render target (poster capture).
@@ -691,17 +773,141 @@ fn build_texture(gl: &glow::Context, api: Api) -> Result<glow::Program, GlError>
     Ok(program)
 }
 
+// --- Glass card and text quads -------------------------------------------------
+//
+// One six-vertex quad is generated from `gl_VertexID`; every draw sets the same
+// quad uniforms, so there is no vertex buffer. The shape shader evaluates a
+// rounded-box SDF (fill, hairline border, top veil, or a soft shadow when
+// `u_softness > 0`); the text shader samples an R8 run bitmap.
+
+const UI_VERTEX_BODY: &str = r"
+out vec2 v_local;
+out vec2 v_uv;
+uniform vec2 u_viewport;
+uniform vec2 u_center;
+uniform vec2 u_quad;
+uniform float u_rotation;
+void main() {
+    vec2 verts[6] = vec2[6](
+        vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0),
+        vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(1.0, 1.0));
+    vec2 corner = verts[gl_VertexID];
+    vec2 local = corner * u_quad;
+    float c = cos(u_rotation);
+    float s = sin(u_rotation);
+    vec2 p = vec2(local.x * c - local.y * s, local.x * s + local.y * c);
+    gl_Position = vec4((u_center + p) / u_viewport * 2.0 - 1.0, 0.0, 1.0);
+    v_local = local;
+    // The run bitmap is uploaded top row first; v_uv.y = 0 is its top.
+    v_uv = vec2(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
+}
+";
+
+const SHAPE_FRAGMENT_BODY: &str = r"
+in vec2 v_local;
+uniform vec4 u_color;
+uniform vec2 u_half;
+uniform float u_radius;
+uniform float u_border;
+uniform vec4 u_border_color;
+uniform float u_softness;
+uniform float u_veil_alpha;
+uniform float u_veil_height;
+float sd_round_box(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - r;
+}
+void main() {
+    float d = sd_round_box(v_local, u_half, u_radius);
+    float aa = 1.0;
+    if (u_softness > 0.0) {
+        // One-quad soft shadow: opaque at the card edge, gone `u_softness` out.
+        frag_color = vec4(u_color.rgb, u_color.a * (1.0 - smoothstep(0.0, u_softness, d)));
+        return;
+    }
+    float mask = 1.0 - smoothstep(-aa, aa, d);
+    float border_a = 0.0;
+    if (u_border > 0.0) {
+        border_a = mask * smoothstep(-u_border - aa, -u_border + aa, d);
+    }
+    float fill_a = u_color.a * mask;
+    float edge_a = u_border_color.a * border_a;
+    vec3 rgb = u_border_color.rgb * edge_a + u_color.rgb * fill_a * (1.0 - edge_a);
+    float a = edge_a + fill_a * (1.0 - edge_a);
+    if (u_veil_alpha > 0.0) {
+        float t = clamp((u_half.y - v_local.y) / (2.0 * u_half.y), 0.0, 1.0);
+        float veil = u_veil_alpha * (1.0 - smoothstep(0.0, u_veil_height, t));
+        rgb = mix(rgb, vec3(1.0), veil);
+        a = max(a, veil);
+    }
+    frag_color = vec4(rgb, a);
+}
+";
+
+const UI_TEXT_FRAGMENT_BODY: &str = r"
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec4 u_color;
+void main() {
+    float alpha = texture(u_tex, v_uv).r;
+    frag_color = vec4(u_color.rgb, u_color.a * alpha);
+}
+";
+
+fn ui_vertex_source(api: Api) -> String {
+    let header = match api {
+        Api::Gles => "#version 300 es\n",
+        Api::Gl => "#version 330 core\n",
+    };
+    format!("{header}{UI_VERTEX_BODY}")
+}
+
+fn shape_fragment_source(api: Api) -> String {
+    let header = match api {
+        Api::Gles => "#version 300 es\nprecision highp float;\n",
+        Api::Gl => "#version 330 core\n",
+    };
+    format!("{header}out vec4 frag_color;\n{SHAPE_FRAGMENT_BODY}")
+}
+
+fn ui_text_fragment_source(api: Api) -> String {
+    let header = match api {
+        Api::Gles => "#version 300 es\nprecision highp float;\nprecision highp sampler2D;\n",
+        Api::Gl => "#version 330 core\n",
+    };
+    format!("{header}out vec4 frag_color;\n{UI_TEXT_FRAGMENT_BODY}")
+}
+
+fn build_ui_shape(gl: &glow::Context, api: Api) -> Result<glow::Program, GlError> {
+    let (program, _vao) =
+        build_program_with(gl, &ui_vertex_source(api), &shape_fragment_source(api))?;
+    Ok(program)
+}
+
+fn build_ui_text(gl: &glow::Context, api: Api) -> Result<glow::Program, GlError> {
+    let (program, _vao) =
+        build_program_with(gl, &ui_vertex_source(api), &ui_text_fragment_source(api))?;
+    Ok(program)
+}
+
 fn build_program(
     gl: &glow::Context,
     api: Api,
     fragment_source: &str,
 ) -> Result<(glow::Program, glow::VertexArray), GlError> {
-    let vertex_source = vertex_source(api);
+    build_program_with(gl, &vertex_source(api), fragment_source)
+}
+
+fn build_program_with(
+    gl: &glow::Context,
+    vertex_source: &str,
+    fragment_source: &str,
+) -> Result<(glow::Program, glow::VertexArray), GlError> {
     // SAFETY: a context is current, and the shader sources are static strings.
     unsafe {
         let program = gl.create_program().map_err(GlError::Gl)?;
         let vertex = gl.create_shader(glow::VERTEX_SHADER).map_err(GlError::Gl)?;
-        gl.shader_source(vertex, &vertex_source);
+        gl.shader_source(vertex, vertex_source);
         gl.compile_shader(vertex);
         if !gl.get_shader_compile_status(vertex) {
             return Err(GlError::Gl(gl.get_shader_info_log(vertex)));
@@ -730,6 +936,163 @@ fn build_program(
     }
 }
 
+/// One quad in pixels, bottom-left origin. `quad` is the drawn extent; `half`
+/// is the SDF shape's half-size (the shadow's quad is larger than its shape).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Quad {
+    pub center: [f32; 2],
+    pub quad: [f32; 2],
+    pub half: [f32; 2],
+    pub rotation: f32,
+}
+
+impl Quad {
+    pub(crate) fn rect(x: f32, y: f32, width: f32, height: f32) -> Self {
+        let half = [width * 0.5, height * 0.5];
+        Self {
+            center: [x + half[0], y + half[1]],
+            quad: half,
+            half,
+            rotation: 0.0,
+        }
+    }
+
+    /// A quad whose drawn extent is `expand` pixels larger than the SDF shape.
+    pub(crate) fn shadow(x: f32, y: f32, width: f32, height: f32, expand: f32) -> Self {
+        let mut quad = Self::rect(x, y, width, height);
+        quad.quad = [quad.half[0] + expand, quad.half[1] + expand];
+        quad
+    }
+}
+
+/// One rounded-box/quad draw for the glass card, avatar, shadow or chevron.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShapeDraw {
+    pub quad: Quad,
+    pub color: theme::Rgba,
+    pub radius: f32,
+    pub border: f32,
+    pub border_color: theme::Rgba,
+    pub softness: f32,
+    pub veil_alpha: f32,
+    pub veil_height: f32,
+}
+
+impl ShapeDraw {
+    pub(crate) fn fill(quad: Quad, color: theme::Rgba, radius: f32) -> Self {
+        Self {
+            quad,
+            color,
+            radius,
+            border: 0.0,
+            border_color: theme::Rgba::new(0.0, 0.0, 0.0, 0.0),
+            softness: 0.0,
+            veil_alpha: 0.0,
+            veil_height: 0.0,
+        }
+    }
+}
+
+/// One textured-quad draw for a text run.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TextDraw {
+    pub quad: Quad,
+    pub texture: glow::Texture,
+    pub color: theme::Rgba,
+}
+
+/// Everything the UI pass draws over the video, in device pixels.
+#[derive(Debug, Default)]
+pub(crate) struct Scene {
+    pub shapes: Vec<ShapeDraw>,
+    pub texts: Vec<TextDraw>,
+}
+
+struct UiUniforms {
+    viewport: Option<glow::UniformLocation>,
+    center: Option<glow::UniformLocation>,
+    quad: Option<glow::UniformLocation>,
+    rotation: Option<glow::UniformLocation>,
+}
+
+impl UiUniforms {
+    /// SAFETY: `program` is linked on a current context.
+    unsafe fn load(gl: &glow::Context, program: glow::Program) -> Self {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            Self {
+                viewport: gl.get_uniform_location(program, "u_viewport"),
+                center: gl.get_uniform_location(program, "u_center"),
+                quad: gl.get_uniform_location(program, "u_quad"),
+                rotation: gl.get_uniform_location(program, "u_rotation"),
+            }
+        }
+    }
+
+    /// SAFETY: the UI program is current.
+    unsafe fn set(&self, gl: &glow::Context, viewport: [f32; 2], quad: &Quad) {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            gl.uniform_2_f32(self.viewport.as_ref(), viewport[0], viewport[1]);
+            gl.uniform_2_f32(self.center.as_ref(), quad.center[0], quad.center[1]);
+            gl.uniform_2_f32(self.quad.as_ref(), quad.quad[0], quad.quad[1]);
+            gl.uniform_1_f32(self.rotation.as_ref(), quad.rotation);
+        }
+    }
+}
+
+struct ShapeUniforms {
+    common: UiUniforms,
+    color: Option<glow::UniformLocation>,
+    half: Option<glow::UniformLocation>,
+    radius: Option<glow::UniformLocation>,
+    border: Option<glow::UniformLocation>,
+    border_color: Option<glow::UniformLocation>,
+    softness: Option<glow::UniformLocation>,
+    veil_alpha: Option<glow::UniformLocation>,
+    veil_height: Option<glow::UniformLocation>,
+}
+
+impl ShapeUniforms {
+    /// SAFETY: `program` is linked on a current context.
+    unsafe fn load(gl: &glow::Context, program: glow::Program) -> Self {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            Self {
+                common: UiUniforms::load(gl, program),
+                color: gl.get_uniform_location(program, "u_color"),
+                half: gl.get_uniform_location(program, "u_half"),
+                radius: gl.get_uniform_location(program, "u_radius"),
+                border: gl.get_uniform_location(program, "u_border"),
+                border_color: gl.get_uniform_location(program, "u_border_color"),
+                softness: gl.get_uniform_location(program, "u_softness"),
+                veil_alpha: gl.get_uniform_location(program, "u_veil_alpha"),
+                veil_height: gl.get_uniform_location(program, "u_veil_height"),
+            }
+        }
+    }
+}
+
+struct TextUniforms {
+    common: UiUniforms,
+    texture: Option<glow::UniformLocation>,
+    color: Option<glow::UniformLocation>,
+}
+
+impl TextUniforms {
+    /// SAFETY: `program` is linked on a current context.
+    unsafe fn load(gl: &glow::Context, program: glow::Program) -> Self {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            Self {
+                common: UiUniforms::load(gl, program),
+                texture: gl.get_uniform_location(program, "u_tex"),
+                color: gl.get_uniform_location(program, "u_color"),
+            }
+        }
+    }
+}
+
 /// One EGL surface + context for one output (or the dev window).
 pub(crate) struct SurfaceGl {
     surface: GlutinSurface<WindowSurface>,
@@ -738,11 +1101,15 @@ pub(crate) struct SurfaceGl {
     gl: glow::Context,
     program: glow::Program,
     texture_program: glow::Program,
+    ui_shape_program: glow::Program,
+    ui_text_program: glow::Program,
     vao: glow::VertexArray,
     gradient_alpha: Option<glow::UniformLocation>,
     texture_tex: Option<glow::UniformLocation>,
     texture_uv: Option<glow::UniformLocation>,
     texture_alpha: Option<glow::UniformLocation>,
+    shape_uniforms: ShapeUniforms,
+    ui_text_uniforms: TextUniforms,
     width: NonZeroU32,
     height: NonZeroU32,
 }
@@ -796,18 +1163,18 @@ impl SurfaceGl {
         Ok(())
     }
 
-    /// Draw one frame (gradient + poster + video + dip) and swap it.
-    pub(crate) fn draw(&mut self, frame: &Frame) -> Result<(), GlError> {
+    /// Draw one frame (gradient + poster + video + dip + UI) and swap it.
+    pub(crate) fn draw(&mut self, frame: &Frame, scene: Option<&Scene>) -> Result<(), GlError> {
         let context = self.context.take().ok_or(GlError::ContextLost)?;
         let current = context.make_current(&self.surface)?;
-        self.draw_current(frame);
+        self.draw_current(frame, scene);
         let swapped = self.surface.swap_buffers(&current).map_err(GlError::Egl);
         let not_current = current.make_not_current()?;
         self.context = Some(not_current);
         swapped
     }
 
-    fn draw_current(&self, frame: &Frame) {
+    fn draw_current(&self, frame: &Frame, scene: Option<&Scene>) {
         let output_aspect = self.width.get() as f32 / self.height.get() as f32;
         // SAFETY: this context is current on this thread and owns
         // `program`/`texture_program`/`vao`; the texture names belong to the
@@ -838,9 +1205,80 @@ impl SurfaceGl {
                 // video, so a hard cut at the midpoint is never visible.
                 self.draw_gradient(frame.dip_alpha);
             }
+            if let Some(scene) = scene {
+                self.draw_scene(scene);
+            }
 
             self.gl.bind_vertex_array(None);
             self.gl.disable(glow::BLEND);
+        }
+    }
+
+    /// SAFETY: the context is current and `vao` is bound.
+    unsafe fn draw_scene(&self, scene: &Scene) {
+        let viewport = [self.width.get() as f32, self.height.get() as f32];
+        // SAFETY: guaranteed by the caller; all programs/VAO belong to this
+        // context and the text textures to the share group.
+        unsafe {
+            if !scene.shapes.is_empty() {
+                self.gl.use_program(Some(self.ui_shape_program));
+                for shape in &scene.shapes {
+                    self.shape_uniforms
+                        .common
+                        .set(&self.gl, viewport, &shape.quad);
+                    self.gl.uniform_4_f32(
+                        self.shape_uniforms.color.as_ref(),
+                        shape.color.r,
+                        shape.color.g,
+                        shape.color.b,
+                        shape.color.a,
+                    );
+                    self.gl.uniform_2_f32(
+                        self.shape_uniforms.half.as_ref(),
+                        shape.quad.half[0],
+                        shape.quad.half[1],
+                    );
+                    self.gl
+                        .uniform_1_f32(self.shape_uniforms.radius.as_ref(), shape.radius);
+                    self.gl
+                        .uniform_1_f32(self.shape_uniforms.border.as_ref(), shape.border);
+                    self.gl.uniform_4_f32(
+                        self.shape_uniforms.border_color.as_ref(),
+                        shape.border_color.r,
+                        shape.border_color.g,
+                        shape.border_color.b,
+                        shape.border_color.a,
+                    );
+                    self.gl
+                        .uniform_1_f32(self.shape_uniforms.softness.as_ref(), shape.softness);
+                    self.gl
+                        .uniform_1_f32(self.shape_uniforms.veil_alpha.as_ref(), shape.veil_alpha);
+                    self.gl
+                        .uniform_1_f32(self.shape_uniforms.veil_height.as_ref(), shape.veil_height);
+                    self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                }
+            }
+            if !scene.texts.is_empty() {
+                self.gl.use_program(Some(self.ui_text_program));
+                self.gl.active_texture(glow::TEXTURE0);
+                self.gl
+                    .uniform_1_i32(self.ui_text_uniforms.texture.as_ref(), 0);
+                for text in &scene.texts {
+                    self.ui_text_uniforms
+                        .common
+                        .set(&self.gl, viewport, &text.quad);
+                    self.gl.uniform_4_f32(
+                        self.ui_text_uniforms.color.as_ref(),
+                        text.color.r,
+                        text.color.g,
+                        text.color.b,
+                        text.color.a,
+                    );
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(text.texture));
+                    self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                }
+                self.gl.bind_texture(glow::TEXTURE_2D, None);
+            }
         }
     }
 

@@ -220,6 +220,8 @@ pub(crate) struct State {
     /// before `OutputState` forgets the output, so it cannot reconcile itself.
     reconcile: bool,
     started_once: bool,
+    /// The frosted-glass card: text cache and the config-driven strings.
+    card: crate::ui::card::Card,
     /// Standalone `--video` playlist (no `--ipc-fd`).
     standalone: Option<Standalone>,
 }
@@ -402,6 +404,7 @@ impl Client {
             monitors: Monitors::All,
             reconcile: false,
             started_once: false,
+            card: crate::ui::card::Card::new(),
             standalone: None,
         };
 
@@ -664,6 +667,7 @@ impl State {
                     );
                     self.dip_ms = Duration::from_millis(u64::from(ui.dip_ms));
                     self.monitors = ui.monitors.clone();
+                    self.card.set_config(&ui);
                     self.apply_monitors();
                     if let Some(video) = self.video.as_mut() {
                         video.set_hwdec(&ui.hwdec);
@@ -1049,17 +1053,32 @@ impl State {
         let mut creation_failed = false;
         let mut draw_failed = false;
 
+        // The compositor's configure size is in surface (logical) coordinates,
+        // so the card is laid out directly in those units.
+        let (width, height) = if width == 0 || height == 0 {
+            self.panes
+                .iter()
+                .find(|pane| pane.wl_surface() == surface)
+                .map_or((width, height), |pane| pane.fallback)
+        } else {
+            (width, height)
+        };
+        let (width, height) = (width.max(1), height.max(1));
+
+        // Text textures live in the share group, so the card is built once and
+        // every pane can draw it.
+        let scene = match self.gl.as_mut() {
+            Some(gl) => self
+                .card
+                .scene(gl, (width, height), 1.0, chrono::Local::now()),
+            None => Default::default(),
+        };
+
         if let Some(pane) = self
             .panes
             .iter_mut()
             .find(|pane| pane.wl_surface() == surface)
         {
-            let (width, height) = if width == 0 || height == 0 {
-                pane.fallback
-            } else {
-                (width, height)
-            };
-            let (width, height) = (width.max(1), height.max(1));
             pane.size = (width, height);
 
             if pane.gl.is_none() {
@@ -1076,8 +1095,9 @@ impl State {
             }
 
             if !creation_failed && let Some(gl) = pane.gl.as_mut() {
-                let result: Result<(), GlError> =
-                    gl.resize(width, height).and_then(|()| gl.draw(frame));
+                let result: Result<(), GlError> = gl
+                    .resize(width, height)
+                    .and_then(|()| gl.draw(frame, Some(&scene)));
                 match result {
                     Ok(()) => {
                         let now = Instant::now();

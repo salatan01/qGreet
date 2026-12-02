@@ -30,7 +30,7 @@ const SHADOW: f32 = 0.10;
 const WELCOME_SIZE: f32 = 0.040;
 const CLOCK_SIZE: f32 = 0.230;
 const DATE_SIZE: f32 = 0.045;
-const AVATAR_SIZE: f32 = 0.150;
+const AVATAR_SIZE: f32 = 0.110;
 const USERNAME_SIZE: f32 = 0.052;
 const HINT_SIZE: f32 = 0.034;
 const CHEVRON_SIZE: f32 = 0.032;
@@ -130,9 +130,10 @@ impl Layout {
         let width = (CARD_WIDTH_FRACTION * output_width).clamp(CARD_WIDTH_MIN, CARD_WIDTH_MAX);
         let height = CARD_ASPECT * width;
         let margin = MARGIN_FRACTION * output_height;
+        // GL has a bottom-left origin, so the bottom margin is the card's `y`.
         let card = Rect {
             x: (output_width - margin - width).max(0.0),
-            y: (output_height - margin - height).max(0.0),
+            y: margin.min((output_height - height).max(0.0)),
             width,
             height,
         };
@@ -282,7 +283,9 @@ mod tests {
         let layout = Layout::new(1920.0, 1080.0);
         let margin = 0.03 * 1080.0;
         assert!((layout.card.right() - (1920.0 - margin)).abs() < 0.01);
-        assert!((layout.card.y - (1080.0 - margin - layout.card.height)).abs() < 0.01);
+        // Bottom-left origin: the bottom margin is the card's y, clamped so the
+        // card never leaves the output on a very short screen.
+        assert!((layout.card.y - margin).abs() < 0.01);
     }
 
     #[test]
