@@ -413,6 +413,11 @@ pub(crate) struct State {
     /// Milliseconds between the last two frame callbacks, from the compositor's
     /// own clock: shows whether a jittery cadence is ours or the compositor's.
     callback_delta_ms: u32,
+    /// When the previous frame callback was handled, and the wall-clock spacing
+    /// to this one: a gap larger than `callback_delta_ms` means the main loop
+    /// was busy when the callback arrived (e.g. servicing mpv).
+    last_callback_at: Option<Instant>,
+    callback_wall_ms: u128,
     /// Base of the animation clock: the first callback's timestamp and the
     /// renderer's elapsed time when it arrived, so the clock is continuous from
     /// before the first frame.
@@ -634,6 +639,8 @@ impl Client {
             stats: FrameStats::new(start),
             frame_clock_ms: None,
             callback_delta_ms: 0,
+            last_callback_at: None,
+            callback_wall_ms: 0,
             clock_base_ms: None,
             clock_base_elapsed: 0.0,
             standalone: None,
@@ -1102,31 +1109,40 @@ impl State {
         }
         self.animation.update(animation_now);
 
-        let mut redraw = self.animation.is_animating();
+        // The chevron bobs forever, so a visible card is always an animation:
+        // every frame callback draws, whether or not the video produced a frame.
+        let card_visible = !self.animation.is_hidden(animation_now);
+        // While the card is visible the frame callback is the only draw clock
+        // (see `CompositorHandler::frame`): a second, tick-driven draw would
+        // race it and miss every other vblank. The tick draws when the card is
+        // hidden (video only), as a fallback when the callback chain stalls,
+        // and whenever no pane has a callback armed (a hidden phase skipped the
+        // draw and would otherwise leave the chain dead until the timeout).
+        let stalled = self
+            .panes
+            .iter()
+            .any(|pane| now.saturating_duration_since(pane.last_present) >= CALLBACK_STALL);
+        let armed = self.panes.iter().any(|pane| pane.callback_armed);
+        let callback_drives = card_visible && !stalled && armed;
+
+        // mpv is serviced where the frame clock is: after the present inside
+        // the frame callback. Only when that clock is idle (hidden card, a
+        // stalled chain, nothing armed) does the tick service it, so an mpv
+        // render can never start just before a callback and delay the present.
+        let mut drew_frame = false;
+        let mut video_redraw = false;
+        if !callback_drives {
+            (drew_frame, video_redraw) = self.service_video(now);
+        }
+
+        let mut redraw = self.animation.is_animating() || video_redraw;
         let mut reasons = Reasons::default();
         if self.animation.is_animating() {
             reasons |= Reasons::ANIMATION;
         }
-        let mut messages = Vec::new();
-        if let Some(video) = self.video.as_mut()
-            && let Some(gl) = self.gl.as_mut()
-        {
-            let service_started = Instant::now();
-            let service = video.service(gl, now);
-            let service_ms = service_started.elapsed().as_millis();
-            if service_ms >= 20 {
-                tracing::warn!(service_ms, "video service is slow");
-            }
-            if service.drew_frame {
-                reasons |= Reasons::VIDEO;
-                self.video_due = true;
-            }
-            redraw |= service.drew_frame;
-            messages = service.messages;
-        }
-        for message in messages {
-            tracing::trace!(?message, "tick: handling video message");
-            self.on_video_msg(message, now, &mut redraw);
+        if drew_frame {
+            reasons |= Reasons::VIDEO;
+            self.video_due = true;
         }
 
         // The poster dissolves into the first live frame (5b); it is only
@@ -1141,9 +1157,6 @@ impl State {
         if self.poster_started.is_some() || self.dip.is_some() {
             redraw = true;
         }
-        // The chevron bobs forever, so a visible card is always an animation:
-        // every frame callback draws, whether or not the video produced a frame.
-        let card_visible = !self.animation.is_hidden(animation_now);
         if card_visible {
             reasons |= Reasons::ANIMATION;
             redraw = true;
@@ -1152,19 +1165,7 @@ impl State {
             if std::mem::take(&mut self.pending_input) {
                 reasons |= Reasons::INPUT;
             }
-            // While the card is visible the frame callback is the only draw
-            // clock (see `CompositorHandler::frame`): a second, tick-driven
-            // draw would race it and miss every other vblank. The tick draws
-            // when the card is hidden (video only), as a fallback when the
-            // callback chain stalls, and whenever no pane has a callback armed
-            // (a hidden phase skipped the draw and would otherwise leave the
-            // chain dead until the stall timeout).
-            let stalled = self
-                .panes
-                .iter()
-                .any(|pane| now.saturating_duration_since(pane.last_present) >= CALLBACK_STALL);
-            let armed = self.panes.iter().any(|pane| pane.callback_armed);
-            if !card_visible || stalled || !armed {
+            if !callback_drives {
                 if std::mem::take(&mut self.video_due) {
                     reasons |= Reasons::VIDEO;
                 }
@@ -1191,6 +1192,33 @@ impl State {
         if self.animation.unlock_finished() {
             self.finish(Exit::Unlocked);
         }
+    }
+
+    /// Service mpv once: render a new frame if it is ready and handle the
+    /// messages that produced. Returns `(drew_frame, wants_redraw)`; the latter
+    /// also covers a message that changed what is on screen (`ended`, `failed`,
+    /// a gapless `play`).
+    fn service_video(&mut self, now: Instant) -> (bool, bool) {
+        let mut drew_frame = false;
+        let mut messages = Vec::new();
+        if let Some(video) = self.video.as_mut()
+            && let Some(gl) = self.gl.as_mut()
+        {
+            let service_started = Instant::now();
+            let service = video.service(gl, now);
+            let service_ms = service_started.elapsed().as_millis();
+            if service_ms >= 20 {
+                tracing::warn!(service_ms, "video service is slow");
+            }
+            drew_frame = service.drew_frame;
+            messages = service.messages;
+        }
+        let mut redraw = drew_frame;
+        for message in messages {
+            tracing::trace!(?message, "handling video message");
+            self.on_video_msg(message, now, &mut redraw);
+        }
+        (drew_frame, redraw)
     }
 
     fn current_frame(&self, now: Instant) -> Frame {
@@ -1598,10 +1626,12 @@ impl State {
                         presented = Some(now);
                         pane.frame_ready = false;
                         let callback_delta_ms = self.callback_delta_ms;
+                        let callback_wall_ms = self.callback_wall_ms;
                         tracing::debug!(
                             frame_ms,
                             draw_ms,
                             callback_delta_ms,
+                            callback_wall_ms,
                             serial,
                             scale = render_scale,
                             "frame"
@@ -1819,6 +1849,11 @@ impl CompositorHandler for State {
         surface: &wl_surface::WlSurface,
         time: u32,
     ) {
+        let arrived = Instant::now();
+        self.callback_wall_ms = self.last_callback_at.map_or(0, |last| {
+            arrived.saturating_duration_since(last).as_millis()
+        });
+        self.last_callback_at = Some(arrived);
         self.note_frame_clock(time);
         self.stats.add_callback();
         if let Some(pane) = self
@@ -1845,6 +1880,12 @@ impl CompositorHandler for State {
             }
             self.redraw_panes(now, animation_now, reasons);
             self.stats.tick(now);
+            // Prepare the next video frame only after this one is presented:
+            // mpv's render then never sits between a callback and its draw,
+            // where it would delay the commit by however long it blocks.
+            if self.service_video(Instant::now()).0 {
+                self.video_due = true;
+            }
         }
         self.mark_first_frame();
     }
