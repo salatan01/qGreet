@@ -13,9 +13,7 @@ fmt-check:
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
 test:
-    # --no-tests=pass: the M0 stubs have no tests yet (nextest >= 0.9 fails otherwise).
-    # Remove once M1 lands its first tests; see docs/DECISIONS.md.
-    cargo nextest run --workspace --no-tests=pass
+    cargo nextest run --workspace
 build:
     cargo build --workspace --release
 
