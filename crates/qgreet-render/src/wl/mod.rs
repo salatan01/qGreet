@@ -76,6 +76,9 @@ pub(crate) enum Exit {
     NoLayerShell,
     /// EGL/GL could not be initialised, so this can never work here.
     NoEgl,
+    /// A live surface failed to draw (lost context): restart us, the greeter
+    /// must not end with no desktop behind it.
+    RenderFailed,
     /// `hello.protocol` was rejected; the supervisor sent `quit` before `config`.
     ProtocolMismatch,
 }
@@ -89,6 +92,8 @@ impl Exit {
             | Exit::SupervisorGone
             | Exit::CompositorGone
             | Exit::NoInput => exit::CLEAN,
+            // Crash code: `qgreetd` restarts the renderer with backoff.
+            Exit::RenderFailed => 70,
         }
     }
 }
@@ -685,7 +690,9 @@ impl State {
         if creation_failed {
             self.finish(Exit::NoEgl);
         } else if draw_failed {
-            self.finish(Exit::CompositorGone);
+            // A transient draw failure is not "the compositor is gone": exit 0
+            // here would end the greeter without a desktop behind it.
+            self.finish(Exit::RenderFailed);
         } else {
             self.mark_first_frame();
         }
@@ -1065,7 +1072,7 @@ delegate_dispatch2!(State);
 #[cfg(test)]
 mod tests {
     use super::{Exit, batch_exit, capability_counts, first_exit};
-    use qgreet_proto::{PROTOCOL_VERSION, SupervisorMsg};
+    use qgreet_proto::{PROTOCOL_VERSION, SupervisorMsg, exit};
     use smithay_client_toolkit::seat::Capability;
 
     #[test]
@@ -1110,6 +1117,17 @@ mod tests {
         let mut exit = None;
         assert!(first_exit(&mut exit, Exit::NoEgl));
         assert_eq!(exit, Some(Exit::NoEgl));
+    }
+
+    #[test]
+    fn a_transient_draw_failure_asks_for_a_restart() {
+        // A draw that fails on a live surface is a lost GL context, not "the
+        // compositor is gone". Exit 0 would end the greeter with no desktop
+        // behind it, and 10 would stop the supervisor retrying: it must be a
+        // crash code (`docs/PROTOCOL.md`, exit codes).
+        assert_eq!(Exit::RenderFailed.code(), 70);
+        assert_ne!(Exit::RenderFailed.code(), exit::CLEAN);
+        assert_ne!(Exit::RenderFailed.code(), exit::NO_RETRY);
     }
 
     #[test]
