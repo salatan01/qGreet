@@ -5,11 +5,6 @@
 //! logical pixels computed from the output's logical size, so the card keeps
 //! its physical size on HiDPI outputs.
 
-// The glass and text passes that consume these land in the next steps of M5;
-// until then the binary sees only the tests using them. Removed with the draw
-// wiring so real dead code still fails the gate.
-#![allow(dead_code)]
-
 use chrono::format::{Item, StrftimeItems};
 use chrono::{DateTime, Local};
 use std::fmt::Write;
@@ -34,6 +29,28 @@ const AVATAR_SIZE: f32 = 0.110;
 const USERNAME_SIZE: f32 = 0.052;
 const HINT_SIZE: f32 = 0.034;
 const CHEVRON_SIZE: f32 = 0.032;
+
+// --- Motion (`ui/animation.rs`) ------------------------------------------------
+/// The entrance: the card rises this far (logical px) while it fades in.
+pub const ENTRANCE_OFFSET: f32 = 26.0;
+pub const ENTRANCE_SCALE: f32 = 0.015;
+pub const ENTRANCE_SECONDS: f64 = 0.55;
+/// If no video frame arrives, the card still appears after this long.
+pub const ENTRANCE_DEADLINE_SECONDS: f64 = 1.6;
+/// Drag progress towards the unlock threshold fades and shrinks the card.
+pub const DRAG_FADE: f32 = 0.35;
+pub const DRAG_SCALE: f32 = 0.045;
+/// An upward flick faster than this (logical px/s) unlocks before the full
+/// threshold. A pause before release is not a flick.
+pub const FLICK_VELOCITY: f32 = 900.0;
+pub const SPRING_SECONDS: f64 = 0.45;
+/// Unlock: fade out while growing 1.045x and rising, in 520 ms.
+pub const UNLOCK_SECONDS: f64 = 0.52;
+pub const UNLOCK_SCALE: f32 = 0.045;
+pub const UNLOCK_RISE: f32 = 120.0;
+/// The "Swipe up" chevron drifts by this many logical px at this frequency.
+pub const CHEVRON_BOB: f32 = 3.5;
+pub const CHEVRON_BOB_HZ: f32 = 0.7;
 
 /// Default formats, also the safe fallback for an invalid user format.
 pub const DEFAULT_TIME_FORMAT: &str = "%H:%M";
@@ -73,7 +90,9 @@ impl Rgba {
     }
 
     /// Composite this colour over an opaque background, returning the resulting
-    /// opaque sRGB colour.
+    /// opaque sRGB colour. Contrast maths only: the runtime composites in the
+    /// fragment shader.
+    #[cfg(test)]
     pub fn over(self, background: [f32; 3]) -> [f32; 3] {
         let a = self.a.clamp(0.0, 1.0);
         [
@@ -84,6 +103,7 @@ impl Rgba {
     }
 
     /// The opaque sRGB channels, ignoring alpha (for contrast maths).
+    #[cfg(test)]
     pub fn rgb(self) -> [f32; 3] {
         [self.r, self.g, self.b]
     }
@@ -159,6 +179,7 @@ impl Layout {
 
     /// The card rectangle expanded by the soft shadow, in pixels. Clamped to the
     /// output: the card is the only thing allowed to change pixels.
+    #[cfg(test)]
     pub fn glass_bounds(&self) -> Rect {
         let x = (self.card.x - self.shadow).max(0.0);
         let y = (self.card.y - self.shadow).max(0.0);
@@ -172,6 +193,7 @@ impl Layout {
 }
 
 /// WCAG relative luminance of an opaque sRGB colour.
+#[cfg(test)]
 pub fn relative_luminance(rgb: [f32; 3]) -> f32 {
     let channel = |value: f32| {
         let value = value.clamp(0.0, 1.0);
@@ -185,6 +207,7 @@ pub fn relative_luminance(rgb: [f32; 3]) -> f32 {
 }
 
 /// WCAG contrast ratio between two opaque sRGB colours, in `1.0..=21.0`.
+#[cfg(test)]
 pub fn contrast_ratio(a: [f32; 3], b: [f32; 3]) -> f32 {
     let (la, lb) = (relative_luminance(a), relative_luminance(b));
     let (bright, dark) = if la >= lb { (la, lb) } else { (lb, la) };
@@ -193,6 +216,7 @@ pub fn contrast_ratio(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// The brightest background the card can show: the tint over a pure-white
 /// blurred frame. If the clock wins here it wins over any video.
+#[cfg(test)]
 pub fn worst_case_card_background() -> [f32; 3] {
     TINT.over([1.0, 1.0, 1.0])
 }
@@ -229,17 +253,6 @@ fn format_or(now: DateTime<Local>, format: &str, fallback: &str) -> String {
         }
     }
     out
-}
-
-/// The text the clock atlas is keyed on: re-rasterise only when this changes
-/// (once a minute for the default format).
-pub fn clock_key(now: DateTime<Local>, format: &str) -> String {
-    format_clock(now, format)
-}
-
-/// The date atlas key; it changes once a day for the default format.
-pub fn date_key(now: DateTime<Local>, format: &str) -> String {
-    format_date(now, format)
 }
 
 /// The shown name: the configured value, else `$USER`, else a neutral word.
@@ -338,18 +351,18 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_key_changes_once_a_minute() {
-        let a = clock_key(moment(9, 5), DEFAULT_TIME_FORMAT);
-        let b = clock_key(moment(9, 5), DEFAULT_TIME_FORMAT);
-        let c = clock_key(moment(9, 6), DEFAULT_TIME_FORMAT);
+    fn the_clock_text_changes_once_a_minute() {
+        let a = format_clock(moment(9, 5), DEFAULT_TIME_FORMAT);
+        let b = format_clock(moment(9, 5), DEFAULT_TIME_FORMAT);
+        let c = format_clock(moment(9, 6), DEFAULT_TIME_FORMAT);
         assert_eq!(a, b);
         assert_ne!(a, c);
     }
 
     #[test]
-    fn the_date_key_changes_once_a_day() {
-        let a = date_key(moment(0, 0), DEFAULT_DATE_FORMAT);
-        let b = date_key(moment(23, 59), DEFAULT_DATE_FORMAT);
+    fn the_date_text_changes_once_a_day() {
+        let a = format_date(moment(0, 0), DEFAULT_DATE_FORMAT);
+        let b = format_date(moment(23, 59), DEFAULT_DATE_FORMAT);
         assert_eq!(a, b);
     }
 

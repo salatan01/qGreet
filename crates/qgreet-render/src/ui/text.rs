@@ -5,10 +5,6 @@
 //! Inter Variable face is added to the font database unconditionally: if the
 //! system has no usable sans font (a bare login session), text still renders.
 
-// The draw wiring lands in the next step of M5; until then only the tests use
-// this module. Removed with the GL integration so real dead code still fails.
-#![allow(dead_code)]
-
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent as Content,
     Weight,
@@ -71,6 +67,7 @@ impl TextShaper {
 
     /// Only the bundled face. Used by tests so shaping does not depend on what
     /// the host happens to have installed.
+    #[cfg(test)]
     pub fn bundled_only() -> Self {
         let mut db = fontdb::Database::new();
         db.load_font_data(FALLBACK_FONT.to_vec());

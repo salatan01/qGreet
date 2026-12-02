@@ -143,6 +143,7 @@ impl Card {
         gl: &mut Gl,
         size_px: (u32, u32),
         scale: f32,
+        visual: crate::ui::animation::Visual,
         now: DateTime<Local>,
     ) -> Scene {
         let scale = if scale.is_finite() && scale > 0.0 {
@@ -154,6 +155,7 @@ impl Card {
         let mut scene = Scene::default();
         self.add_glass(&mut scene, &layout, scale);
         self.add_text(&mut scene, gl, &layout, scale, now);
+        scene.apply_visual(visual, layout.card, scale);
         for texture in self.pending_delete.drain(..) {
             gl.delete_texture(texture);
         }
@@ -283,7 +285,12 @@ impl Card {
 
         let chevron_size = layout.chevron_size * scale;
         let chevron_bottom = hint_top + hint_height + pad * 0.22;
-        self.add_chevron(scene, center_x, chevron_bottom, chevron_size);
+        // The chevron drifts up and down; the rest of the card stays put.
+        let phase = now.timestamp_subsec_millis() as f32 / 1000.0;
+        let bob = (phase * std::f32::consts::TAU * theme::CHEVRON_BOB_HZ).sin()
+            * theme::CHEVRON_BOB
+            * scale;
+        self.add_chevron(scene, center_x, chevron_bottom + bob, chevron_size);
 
         let avatar = layout.avatar_size * scale;
         let avatar_x = left;
@@ -320,7 +327,7 @@ impl Card {
         let name_x = avatar_x + avatar + pad * 0.6;
         if let Some(run) = self.run(gl, Role::Name, &name, name_size, Weight::NORMAL) {
             // Never let a long name run off the card.
-            let max_width = (card.x * scale + width - pad - name_x).max(1.0);
+            let max_width = (card.right() * scale - pad - name_x).max(1.0);
             let drawn = run.width.min(max_width);
             scene.texts.push(TextDraw {
                 quad: Quad::rect(

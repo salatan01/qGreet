@@ -21,7 +21,8 @@ use smithay_client_toolkit::{
     seat::{
         Capability, SeatHandler, SeatState,
         keyboard::{KeyEvent, KeyboardHandler, Keysym},
-        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        pointer::{BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler},
+        touch::TouchHandler,
     },
     shell::{
         WaylandSurface,
@@ -38,7 +39,7 @@ use smithay_client_toolkit::{
 use wayland_client::{
     Connection, Proxy, QueueHandle,
     globals::registry_queue_init,
-    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch},
 };
 
 use qgreet_proto::{Monitors, RendererMsg, SupervisorMsg, exit, poster::Poster};
@@ -222,6 +223,13 @@ pub(crate) struct State {
     started_once: bool,
     /// The frosted-glass card: text cache and the config-driven strings.
     card: crate::ui::card::Card,
+    /// Entrance, drag, spring-back and unlock timing (`ui/animation.rs`).
+    animation: crate::ui::animation::Animate,
+    /// `unlockThreshold`: drag distance that unlocks, as a fraction of the
+    /// output height (`docs/CONFIG.md`).
+    unlock_threshold: f64,
+    /// Touch handles, kept alive so the drag events keep arriving.
+    touches: Vec<wl_touch::WlTouch>,
     /// Standalone `--video` playlist (no `--ipc-fd`).
     standalone: Option<Standalone>,
 }
@@ -405,6 +413,9 @@ impl Client {
             reconcile: false,
             started_once: false,
             card: crate::ui::card::Card::new(),
+            animation: crate::ui::animation::Animate::new(),
+            unlock_threshold: 0.2,
+            touches: Vec::new(),
             standalone: None,
         };
 
@@ -625,6 +636,24 @@ impl State {
         }
     }
 
+    /// Seconds since the renderer started: the animation clock.
+    fn animation_now(&self) -> f64 {
+        Instant::now()
+            .saturating_duration_since(self.start)
+            .as_secs_f64()
+    }
+
+    /// The unlock distance in surface pixels for the output `surface` is on
+    /// (`unlockThreshold` is a fraction of the output height).
+    fn threshold_for(&self, surface: &wl_surface::WlSurface) -> f32 {
+        let height = self
+            .panes
+            .iter()
+            .find(|pane| pane.wl_surface() == surface)
+            .map_or(FALLBACK_SIZE.1, |pane| pane.size.1.max(1));
+        (self.unlock_threshold * f64::from(height)) as f32
+    }
+
     fn check_timers(&mut self) -> Option<Exit> {
         let now = Instant::now();
         if now >= self.next_heartbeat {
@@ -667,6 +696,7 @@ impl State {
                     );
                     self.dip_ms = Duration::from_millis(u64::from(ui.dip_ms));
                     self.monitors = ui.monitors.clone();
+                    self.unlock_threshold = ui.unlock_threshold;
                     self.card.set_config(&ui);
                     self.apply_monitors();
                     if let Some(video) = self.video.as_mut() {
@@ -784,6 +814,7 @@ impl State {
     /// One main-loop tick: timers, mpv events/frames, animations, redraws.
     fn tick(&mut self) {
         let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.start).as_secs_f64();
         if self.reconcile {
             self.reconcile = false;
             self.apply_monitors();
@@ -796,7 +827,16 @@ impl State {
             return;
         }
 
-        let mut redraw = false;
+        // The card waits for the first video frame, but never longer than the
+        // deadline: a broken video must not hide the way to unlock.
+        if self.video.as_ref().and_then(Video::texture).is_some()
+            || elapsed >= crate::ui::theme::ENTRANCE_DEADLINE_SECONDS
+        {
+            self.animation.begin_entrance(elapsed);
+        }
+        self.animation.update(elapsed);
+
+        let mut redraw = self.animation.is_animating();
         let mut messages = Vec::new();
         if let Some(video) = self.video.as_mut()
             && let Some(gl) = self.gl.as_mut()
@@ -839,6 +879,10 @@ impl State {
         {
             self.poster_started = None;
             self.poster = None;
+        }
+
+        if self.animation.unlock_finished() {
+            self.finish(Exit::Unlocked);
         }
     }
 
@@ -1067,11 +1111,22 @@ impl State {
 
         // Text textures live in the share group, so the card is built once and
         // every pane can draw it.
+        let elapsed = Instant::now()
+            .saturating_duration_since(self.start)
+            .as_secs_f64();
+        let visual = self.animation.visual(elapsed);
         let scene = match self.gl.as_mut() {
             Some(gl) => self
                 .card
-                .scene(gl, (width, height), 1.0, chrono::Local::now()),
+                .scene(gl, (width, height), 1.0, visual, chrono::Local::now()),
             None => Default::default(),
+        };
+        // Fully transparent (before the entrance, after the unlock): draw the
+        // video alone, exactly as if there were no UI.
+        let scene = if self.animation.is_hidden(elapsed) {
+            None
+        } else {
+            Some(&scene)
         };
 
         if let Some(pane) = self
@@ -1097,7 +1152,7 @@ impl State {
             if !creation_failed && let Some(gl) = pane.gl.as_mut() {
                 let result: Result<(), GlError> = gl
                     .resize(width, height)
-                    .and_then(|()| gl.draw(frame, Some(&scene)));
+                    .and_then(|()| gl.draw(frame, scene));
                 match result {
                     Ok(()) => {
                         let now = Instant::now();
@@ -1441,10 +1496,20 @@ impl SeatHandler for State {
                 }
             }
             Capability::Touch => {
-                if capability_counts(capability, false) {
+                let created = match self.seats.get_touch(qh, &seat) {
+                    Ok(touch) => {
+                        self.touches.push(touch);
+                        true
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot create the touch handle");
+                        false
+                    }
+                };
+                if capability_counts(capability, created) {
                     self.any_input = true;
                 }
-                tracing::debug!("touch capability present; drag unlock arrives in M5");
+                tracing::debug!(created, "touch capability present; drag unlock is active");
             }
             _ => {}
         }
@@ -1468,7 +1533,11 @@ impl SeatHandler for State {
                     pointer.release();
                 }
             }
-            Capability::Touch => {}
+            Capability::Touch => {
+                if let Some(touch) = self.touches.pop() {
+                    touch.release();
+                }
+            }
             _ => {}
         }
     }
@@ -1513,7 +1582,10 @@ impl KeyboardHandler for State {
         let unlock_keys = [Keysym::Return, Keysym::KP_Enter, Keysym::space, Keysym::Up];
         if unlock_keys.contains(&event.keysym) {
             tracing::info!(keysym = ?event.keysym, "unlock key pressed");
-            self.finish(Exit::Unlocked);
+            let now = Instant::now()
+                .saturating_duration_since(self.start)
+                .as_secs_f64();
+            self.animation.begin_unlock(now);
         }
     }
 
@@ -1559,16 +1631,129 @@ impl PointerHandler for State {
         events: &[PointerEvent],
     ) {
         for event in events {
-            if let PointerEventKind::Enter { serial } = event.kind {
-                // The cursor is never visible over the greeter.
-                pointer.set_cursor(serial, None, 0, 0);
-                tracing::debug!(
-                    x = event.position.0,
-                    y = event.position.1,
-                    "pointer entered; cursor hidden"
-                );
+            tracing::trace!(?event.kind, x = event.position.0, y = event.position.1, "pointer event");
+            match event.kind {
+                PointerEventKind::Enter { serial } => {
+                    // The cursor is never visible over the greeter.
+                    pointer.set_cursor(serial, None, 0, 0);
+                    tracing::debug!(
+                        x = event.position.0,
+                        y = event.position.1,
+                        "pointer entered; cursor hidden"
+                    );
+                }
+                PointerEventKind::Press {
+                    time,
+                    button: BTN_LEFT,
+                    ..
+                } => {
+                    let at = f64::from(time) / 1000.0;
+                    let threshold = self.threshold_for(&event.surface);
+                    self.animation.drag_from(event.position.1, at, threshold);
+                }
+                PointerEventKind::Motion { time } if self.animation.is_dragging() => {
+                    let at = f64::from(time) / 1000.0;
+                    self.animation.drag_to(event.position.1, at);
+                }
+                PointerEventKind::Release {
+                    time,
+                    button: BTN_LEFT,
+                    ..
+                } if self.animation.is_dragging() => {
+                    let at = f64::from(time) / 1000.0;
+                    let now = self.animation_now();
+                    let release = self.animation.release(at, now);
+                    tracing::debug!(?release, "pointer released");
+                }
+                // The pointer left the output: spring back rather than leaving
+                // a card stuck half-dragged.
+                PointerEventKind::Leave { .. } if self.animation.is_dragging() => {
+                    let now = self.animation_now();
+                    self.animation.spring(now);
+                    tracing::debug!("pointer left the greeter; springing back");
+                }
+                _ => {}
             }
         }
+    }
+}
+
+impl TouchHandler for State {
+    fn down(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _touch: &wl_touch::WlTouch,
+        _serial: u32,
+        time: u32,
+        surface: wl_surface::WlSurface,
+        _id: i32,
+        position: (f64, f64),
+    ) {
+        let at = f64::from(time) / 1000.0;
+        let threshold = self.threshold_for(&surface);
+        self.animation.drag_from(position.1, at, threshold);
+    }
+
+    fn up(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _touch: &wl_touch::WlTouch,
+        _serial: u32,
+        time: u32,
+        _id: i32,
+    ) {
+        if self.animation.is_dragging() {
+            let at = f64::from(time) / 1000.0;
+            let now = self.animation_now();
+            let release = self.animation.release(at, now);
+            tracing::debug!(?release, "touch released");
+        }
+    }
+
+    fn motion(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _touch: &wl_touch::WlTouch,
+        time: u32,
+        _id: i32,
+        position: (f64, f64),
+    ) {
+        if self.animation.is_dragging() {
+            let at = f64::from(time) / 1000.0;
+            self.animation.drag_to(position.1, at);
+        }
+    }
+
+    fn cancel(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch) {
+        if self.animation.is_dragging() {
+            let now = self.animation_now();
+            self.animation.spring(now);
+            tracing::debug!("touch cancelled; springing back");
+        }
+    }
+
+    fn shape(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _touch: &wl_touch::WlTouch,
+        _id: i32,
+        _major: f64,
+        _minor: f64,
+    ) {
+    }
+
+    fn orientation(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _touch: &wl_touch::WlTouch,
+        _id: i32,
+        _orientation: f64,
+    ) {
     }
 }
 

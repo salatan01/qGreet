@@ -1205,6 +1205,106 @@ pub(crate) struct Scene {
     pub texts: Vec<TextDraw>,
 }
 
+impl Scene {
+    /// Apply the entrance/drag/unlock transform to a card built for this
+    /// output: shift up, scale about the card centre and fade every layer.
+    /// Everything is in device pixels, so `scale` converts the visual's
+    /// surface-pixel offset.
+    pub(crate) fn apply_visual(
+        &mut self,
+        visual: crate::ui::animation::Visual,
+        card: theme::Rect,
+        scale: f32,
+    ) {
+        if visual.offset == 0.0 && visual.opacity == 1.0 && visual.scale == 1.0 {
+            return;
+        }
+        let factor = if visual.scale.is_finite() {
+            visual.scale.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        let opacity = if visual.opacity.is_finite() {
+            visual.opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let origin = [
+            (card.x + card.width * 0.5) * scale,
+            (card.y + card.height * 0.5) * scale,
+        ];
+        let shift = [0.0, visual.offset * scale];
+        let transform = |quad: &mut Quad,
+                         radius: &mut f32,
+                         border: &mut f32,
+                         softness: &mut f32,
+                         veil_height: &mut f32| {
+            quad.center[0] = origin[0] + (quad.center[0] - origin[0]) * factor + shift[0];
+            quad.center[1] = origin[1] + (quad.center[1] - origin[1]) * factor + shift[1];
+            quad.quad[0] *= factor;
+            quad.quad[1] *= factor;
+            quad.half[0] *= factor;
+            quad.half[1] *= factor;
+            *radius *= factor;
+            *border *= factor;
+            *softness *= factor;
+            *veil_height *= factor;
+        };
+        let fade = |color: &mut theme::Rgba| color.a *= opacity;
+
+        if let Some(shadow) = self.shadow.as_mut() {
+            transform(
+                &mut shadow.quad,
+                &mut shadow.radius,
+                &mut shadow.border,
+                &mut shadow.softness,
+                &mut shadow.veil_height,
+            );
+            fade(&mut shadow.color);
+            fade(&mut shadow.border_color);
+        }
+        if let Some(glass) = self.glass.as_mut() {
+            let mut softness = 0.0;
+            transform(
+                &mut glass.quad,
+                &mut glass.radius,
+                &mut glass.border,
+                &mut softness,
+                &mut glass.veil_height,
+            );
+            glass.tint.a *= opacity;
+            glass.border_color.a *= opacity;
+            glass.veil_alpha *= opacity;
+        }
+        for shape in &mut self.shapes {
+            transform(
+                &mut shape.quad,
+                &mut shape.radius,
+                &mut shape.border,
+                &mut shape.softness,
+                &mut shape.veil_height,
+            );
+            fade(&mut shape.color);
+            fade(&mut shape.border_color);
+            shape.veil_alpha *= opacity;
+        }
+        for text in &mut self.texts {
+            let mut radius = 0.0;
+            let mut border = 0.0;
+            let mut softness = 0.0;
+            let mut veil_height = 0.0;
+            transform(
+                &mut text.quad,
+                &mut radius,
+                &mut border,
+                &mut softness,
+                &mut veil_height,
+            );
+            fade(&mut text.color);
+        }
+    }
+}
+
 struct UiUniforms {
     viewport: Option<glow::UniformLocation>,
     center: Option<glow::UniformLocation>,
@@ -1752,7 +1852,10 @@ impl SurfaceGl {
 
     /// Allocate (or reuse) the blur chain for one card size.
     fn ensure_glass(&mut self, width: u32, height: u32) -> Result<(), GlError> {
-        let (width, height) = (width.max(1), height.max(1));
+        // Quantise so a continuously shrinking drag does not reallocate the
+        // chain every frame.
+        let width = width.max(1).div_ceil(16) * 16;
+        let height = height.max(1).div_ceil(16) * 16;
         if self
             .glass
             .as_ref()
@@ -1830,7 +1933,132 @@ fn poll_result(status: u32) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Api, fragment_source, poll_result, rows_bottom_up, vertex_source};
+    use super::{
+        Api, GlassDraw, Quad, Scene, ShapeDraw, TextDraw, fragment_source, poll_result,
+        rows_bottom_up, vertex_source,
+    };
+    use crate::ui::animation::Visual;
+    use crate::ui::theme;
+
+    fn shape(x: f32, y: f32) -> ShapeDraw {
+        let mut shape = ShapeDraw::fill(
+            Quad::rect(x, y, 40.0, 40.0),
+            theme::Rgba::new(1.0, 1.0, 1.0, 0.8),
+            4.0,
+        );
+        shape.border = 2.0;
+        shape.softness = 6.0;
+        shape.veil_alpha = 0.4;
+        shape.veil_height = 20.0;
+        shape
+    }
+
+    #[test]
+    fn the_identity_visual_leaves_the_scene_untouched() {
+        let mut scene = Scene {
+            shadow: Some(shape(0.0, 0.0)),
+            shapes: vec![shape(10.0, 20.0)],
+            ..Scene::default()
+        };
+        let before = scene.shapes[0];
+        scene.apply_visual(
+            Visual {
+                offset: 0.0,
+                opacity: 1.0,
+                scale: 1.0,
+            },
+            theme::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            1.0,
+        );
+        assert_eq!(scene.shapes[0].quad.center, before.quad.center);
+        assert_eq!(scene.shapes[0].color.a, 0.8);
+    }
+
+    #[test]
+    fn the_visual_scales_about_the_card_centre_and_shifts_up() {
+        let card = theme::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        let mut scene = Scene {
+            shapes: vec![shape(80.0, 120.0)],
+            ..Scene::default()
+        };
+        scene.apply_visual(
+            Visual {
+                offset: 30.0,
+                opacity: 0.5,
+                scale: 0.9,
+            },
+            card,
+            1.0,
+        );
+        let drawn = scene.shapes[0];
+        // Centre (100, 140) pulls to (200 + (100-200)*0.9, 150 + (140-150)*0.9)
+        // then rises by 30.
+        assert!((drawn.quad.center[0] - 110.0).abs() < 0.001);
+        assert!((drawn.quad.center[1] - 171.0).abs() < 0.001);
+        assert!((drawn.quad.half[0] - 18.0).abs() < 0.001);
+        assert!((drawn.radius - 3.6).abs() < 0.001);
+        assert!((drawn.border - 1.8).abs() < 0.001);
+        assert!((drawn.veil_height - 18.0).abs() < 0.001);
+        assert!((drawn.color.a - 0.4).abs() < 0.001);
+        assert!((drawn.veil_alpha - 0.2).abs() < 0.001);
+    }
+
+    #[test]
+    fn the_visual_fades_the_glass_and_its_text() {
+        let Some(texture) = std::num::NonZeroU32::new(1).map(glow::NativeTexture) else {
+            return;
+        };
+        let quad = Quad::rect(10.0, 10.0, 40.0, 40.0);
+        let mut scene = Scene {
+            glass: Some(GlassDraw {
+                quad,
+                radius: 8.0,
+                tint: theme::Rgba::new(0.0, 0.0, 0.0, 0.6),
+                border: 1.0,
+                border_color: theme::Rgba::new(1.0, 1.0, 1.0, 0.2),
+                veil_alpha: 0.1,
+                veil_height: 30.0,
+            }),
+            texts: vec![TextDraw {
+                quad,
+                texture,
+                color: theme::Rgba::new(1.0, 1.0, 1.0, 1.0),
+            }],
+            ..Scene::default()
+        };
+        scene.apply_visual(
+            Visual {
+                offset: 0.0,
+                opacity: 0.25,
+                scale: 1.0,
+            },
+            theme::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            2.0,
+        );
+        let glass = scene.glass;
+        assert!(glass.is_some_and(|glass| (glass.tint.a - 0.15).abs() < 0.001));
+        assert!(
+            scene
+                .texts
+                .first()
+                .is_some_and(|text| (text.color.a - 0.25).abs() < 0.001)
+        );
+    }
 
     #[test]
     fn uploaded_rows_are_reversed_for_gl_sampling() {
