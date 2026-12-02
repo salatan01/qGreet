@@ -94,13 +94,14 @@ Acceptance:
 - [x] [S] `cargo clippy --all-targets -D warnings` clean with the workspace lints (no
       `unwrap`/`expect`/`panic` outside tests)
 
-Evidence (2026-12-02): `just check` -> `85 tests run: 85 passed` (fmt + clippy `-D warnings` +
+Evidence (2026-12-02): `just check` -> `93 tests run: 93 passed` (fmt + clippy `-D warnings` +
 nextest). `cargo tree -p qgreet-core | grep -Ei 'wayland|glutin|glow|mpv|cosmic'` is empty.
 Test names: `playlist::tests::random_never_repeats_before_all_files_across_disk_restarts`,
 `config::tests::arbitrary_config_bytes_never_panic`, `history::tests::arbitrary_history_bytes_never_panic`,
 `poster::tests::arbitrary_bytes_are_rejected_without_panicking`, `playlist::tests::pre_pick_is_persisted_but_not_consumed_until_start`,
 `poster_cache::tests::enforces_the_cap_oldest_first`, `poster_cache::tests::removes_posters_whose_video_is_gone`,
-`watcher::tests::reports_an_atomic_replace_after_the_debounce`.
+`watcher::tests::reports_an_atomic_replace_after_the_debounce`, plus `volume::tests` for retries,
+read-back verification, `QGREET_DRY_VOLUME` (never spawns `wpctl`) and the `QGREET_WPCTL` override.
 
 ## M2 - Supervisor (`qgreetd`, `qgreet-fake-render`)
 
