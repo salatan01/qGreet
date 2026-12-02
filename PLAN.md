@@ -159,13 +159,13 @@ keyboard unlock, IPC `hello`/`heartbeat`/`firstFrame`/`unlocked`, clean exit 0,
 `EXIT_NO_RETRY` paths, `--features fault-injection` (`crash-after:Ns`, `hang`, `segv`,
 `bad-hello`). Add the renderer's C-linked dependencies to its `Cargo.toml` here.
 Acceptance:
-- [ ] [S] under headless compositor, `grim` screenshot shows the gradient at full output size
-- [ ] [S] Enter (injected with `wtype` or a tiny uinput/virtual-keyboard helper) -> exit 0
-- [ ] [S] `WAYLAND_DEBUG=1` log shows `wl_pointer.set_cursor` with a null surface after enter
-- [ ] [S] no layer-shell global -> exit code 10 and a clear log line
-- [ ] [S] standalone mode (no `--ipc-fd`) works with `--video`; no input capability for 5 s -> exit 0
-- [ ] [S] every injected fault is survived by `qgreetd` per the failure matrix
-- [ ] [S] first presented frame time logged; record it in `docs/PERF.md`
+- [x] [S] under headless compositor, `grim` screenshot shows the gradient at full output size
+- [x] [S] Enter (injected with `wtype` or a tiny uinput/virtual-keyboard helper) -> exit 0
+- [x] [S] `WAYLAND_DEBUG=1` log shows `wl_pointer.set_cursor` with a null surface after enter
+- [x] [S] no layer-shell global -> exit code 10 and a clear log line
+- [x] [S] standalone mode (no `--ipc-fd`) works with `--video`; no input capability for 5 s -> exit 0
+- [x] [S] every injected fault is survived by `qgreetd` per the failure matrix
+- [x] [S] first presented frame time logged; record it in `docs/PERF.md`
 
 ## M4 - Video (libmpv)
 
