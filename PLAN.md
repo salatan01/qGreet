@@ -82,17 +82,25 @@ Deliverable:
   (scan, `recursive`, sniffing), `volume` (retries, read-back, `QGREET_DRY_VOLUME`,
   `QGREET_WPCTL`), `paths`.
 Acceptance:
-- [ ] [S] >= 80 tests; includes proptests: for any sequence of picks over N files, no file
+- [x] [S] >= 80 tests; includes proptests: for any sequence of picks over N files, no file
       repeats before all N were played, across simulated restarts through the history file
-- [ ] [S] proptest/fuzz: arbitrary bytes as config and as history never panic
-- [ ] [S] config tests cover: layering, bad type -> default, broken file -> last good,
+- [x] [S] proptest/fuzz: arbitrary bytes as config and as history never panic
+- [x] [S] config tests cover: layering, bad type -> default, broken file -> last good,
       string vs list for `videoDirectory`, `~` expansion, hot-reload event on atomic replace
-- [ ] [S] poster format: round-trip; truncated, wrong magic, zero size, absurd dimensions and random bytes are all rejected without panicking; key changes when mtime or size changes
-- [ ] [S] `pending`: valid -> used first; deleted, already played, or from another source set -> ignored; never changes the no-repeat guarantee
-- [ ] [S] cache cleanup: cap enforced oldest-first; posters of deleted videos removed
-- [ ] [S] `cargo tree -p qgreet-core` shows no wayland/glutin/glow/mpv/cosmic crates
-- [ ] [S] `cargo clippy --all-targets -D warnings` clean with the workspace lints (no
+- [x] [S] poster format: round-trip; truncated, wrong magic, zero size, absurd dimensions and random bytes are all rejected without panicking; key changes when mtime or size changes
+- [x] [S] `pending`: valid -> used first; deleted, already played, or from another source set -> ignored; never changes the no-repeat guarantee
+- [x] [S] cache cleanup: cap enforced oldest-first; posters of deleted videos removed
+- [x] [S] `cargo tree -p qgreet-core` shows no wayland/glutin/glow/mpv/cosmic crates
+- [x] [S] `cargo clippy --all-targets -D warnings` clean with the workspace lints (no
       `unwrap`/`expect`/`panic` outside tests)
+
+Evidence (2026-12-02): `just check` -> `85 tests run: 85 passed` (fmt + clippy `-D warnings` +
+nextest). `cargo tree -p qgreet-core | grep -Ei 'wayland|glutin|glow|mpv|cosmic'` is empty.
+Test names: `playlist::tests::random_never_repeats_before_all_files_across_disk_restarts`,
+`config::tests::arbitrary_config_bytes_never_panic`, `history::tests::arbitrary_history_bytes_never_panic`,
+`poster::tests::arbitrary_bytes_are_rejected_without_panicking`, `playlist::tests::pre_pick_is_persisted_but_not_consumed_until_start`,
+`poster_cache::tests::enforces_the_cap_oldest_first`, `poster_cache::tests::removes_posters_whose_video_is_gone`,
+`watcher::tests::reports_an_atomic_replace_after_the_debounce`.
 
 ## M2 - Supervisor (`qgreetd`, `qgreet-fake-render`)
 
