@@ -158,6 +158,15 @@ impl Pane {
     }
 }
 
+impl Drop for Pane {
+    fn drop(&mut self) {
+        // `Drop::drop` runs before the fields, so taking `gl` here destroys the
+        // EGL surface (which refers to this pane's wl_surface) while the
+        // wl_surface is still alive, whatever the field order is.
+        self.gl.take();
+    }
+}
+
 pub(crate) struct State {
     registry: RegistryState,
     outputs: OutputState,
@@ -1182,6 +1191,16 @@ mod tests {
             ipc_reader(Some(&ipc), Ipc::reader_clone),
             Ok(Some(_))
         ));
+    }
+
+    #[test]
+    fn a_pane_tears_down_with_an_explicit_drop() {
+        // `Drop::drop` runs before the fields, which is what lets `Pane::drop`
+        // destroy the EGL surface while the wl_surface is still alive. If the
+        // impl is ever removed this test stops compiling.
+        #[allow(drop_bounds)]
+        fn assert_drop<T: Drop>() {}
+        assert_drop::<super::Pane>();
     }
 
     #[test]
