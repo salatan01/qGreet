@@ -6,7 +6,7 @@
 # Runs the real supervisor + renderer in the headless compositor with
 # QGREET_ALPHA_CHECK=1 and fails if any sampled default-framebuffer pixel is not
 # opaque. The run covers the states that used to leak the desktop through the
-# card: the poster-to-video dissolve, a video-change dip, steady playback and a
+# card: the poster-to-video dissolve, a video change, steady playback and a
 # minute rollover with `timeFormat "%H:%M:%S"`. A final short run forces the
 # 8-bit-alpha EGL fallback (QGREET_ALPHA_EGL8=1) so the colour-mask path is
 # exercised even on drivers that offer an opaque config.
@@ -42,7 +42,7 @@ write_config() {
   cat > "$config" <<JSON
 {
   "videoDirectory": ["$PWD/fixtures/videos"],
-  "mode": "sequential",
+  "mode": "random",
   "playback": $playback,
   "audio": false,
   "volume": null,
@@ -99,7 +99,7 @@ mv "$history.tmp" "$history"
 
 # 2. The poster belongs to `pending`, so this run logs `poster loaded` and
 #    dissolves it into the first live frame. One playback each gives a video
-#    change (and its gradient dip) every few seconds. Start just before a minute
+#    change every few seconds. Start just before a minute
 #    boundary so the `%H:%M:%S` clock rolls over during the run.
 while [ "$(date +%S)" -lt 55 ]; do
   sleep 1
@@ -108,7 +108,7 @@ minute_before="$(date +%M)"
 write_config 1
 run "$work/run2.log" 16 QGREET_ALPHA_CHECK=1
 minute_after="$(date +%M)"
-clean "$work/run2.log" "poster/dip/rollover"
+clean "$work/run2.log" "poster/change/rollover"
 grep -q "poster loaded" "$work/run2.log" || fail "run2 never loaded the poster"
 started="$(grep -c "video started" "$work/run2.log")"
 [ "$started" -ge 2 ] || fail "run2 did not change video (started=$started)"
@@ -117,7 +117,7 @@ grep -q "alpha check summary" "$work/run2.log" || fail "run2 produced no alpha s
 
 # 3. Force the alpha-8 fallback: this is the path where the colour mask and the
 #    opaque region are the only thing keeping the window opaque.
-jq --arg path "$first" '.pending = $path' "$history" > "$history.tmp"
+jq --arg path "$first" '.pending = $path | .played = []' "$history" > "$history.tmp"
 mv "$history.tmp" "$history"
 run "$work/run3.log" 12 QGREET_ALPHA_CHECK=1 QGREET_ALPHA_EGL8=1
 clean "$work/run3.log" "alpha-8 fallback"
@@ -126,4 +126,4 @@ grep -q "EGL config alpha_size=8" "$work/run3.log" || fail "run3 did not use an 
 grep -q "poster loaded" "$work/run3.log" || fail "run3 never loaded the poster"
 grep -q "alpha check summary" "$work/run3.log" || fail "run3 produced no alpha summary"
 
-echo "OK: opaque in steady state, poster dissolve, video-change dip, minute rollover and the alpha-8 fallback"
+echo "OK: opaque in steady state, poster dissolve, video change, minute rollover and the alpha-8 fallback"

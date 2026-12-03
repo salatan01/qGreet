@@ -259,8 +259,9 @@ GPU/panel.
 
    Expect every second to change without the clock disappearing, flickering, or showing a
    stale value; a failed upload must leave the previous second visible. Through a video
-   change, the card fades out and back over the configured 350 ms dip while the clock stays
-   legible. The dev log should show `rasterised a text run role=Clock` once per second and
+   change the new clip crossfades over the old one (200 ms) while the clock stays legible;
+   the log shows `crossfade started` then `crossfade finished` and never `dip_alpha` rising.
+   The dev log should show `rasterised a text run role=Clock` once per second and
    no `cannot upload a text run` warnings. Stop the window when done and remove `$tmp`.
 
 ## UI pass - fluid pacing and 1.25 sharpness (before M6)
@@ -338,9 +339,9 @@ The headless regression is `[S]` and automated; the two looks below are the owne
 
 1. **Headless regression** (`[S]`, already run by the agent). `just alpha-check` builds the
    supervisor and renderer and runs `tests/alpha-check.sh` in the headless compositor. It
-   covers steady playback, the poster-to-video dissolve, a video-change dip, a `%H:%M:%S`
+   covers steady playback, the poster-to-video dissolve, a video change, a `%H:%M:%S`
    minute rollover and a forced alpha-8 EGL fallback. Success is the final line
-   `OK: opaque in steady state, poster dissolve, video-change dip, minute rollover and the
+   `OK: opaque in steady state, poster dissolve, video change, minute rollover and the
    alpha-8 fallback`; no `window alpha is not opaque` and no `min_alpha=254` (or lower) may
    appear. The composited evidence is `docs/screens/alpha-before-text-behind.png` /
    `alpha-after-text-behind.png` and the `*-card-crop.png` pair: before the fix the white
@@ -369,9 +370,10 @@ The headless regression is `[S]` and automated; the two looks below are the owne
    - **First video start / poster dissolve:** at the first card entrance, the area around
      the card (the soft shadow ring and the 1 px border) shows only the video, never glyphs
      or bright bands from the terminal behind it.
-   - **Video change:** every `video started serial=N` in the log should be followed by a
-     clean 350 ms gradient dip. No terminal text may appear through the card or the shadow
-     during the dip or after the new video starts.
+   - **Video change:** every `video started serial=N` after the first should be followed by
+     `crossfade started` / `crossfade finished` (the first video keeps the 350 ms entrance
+     dip). No terminal text may appear through the card or the shadow during or after the
+     change.
    - **Area around the card:** with a bright terminal line directly behind the card, take a
      screenshot (`niri msg action screenshot-screen`) and inspect the shadow. It must be a
      smooth dark falloff over the video, not a text-shaped hole.
@@ -398,3 +400,76 @@ The headless regression is `[S]` and automated; the two looks below are the owne
    `alpha check summary frames=... failures=0 min_alpha=255`; any
    `window alpha is not opaque` line is a failure and should be pasted with the surrounding
    `frame` lines.
+
+## Video latency pass (pre-M6)
+
+Startup and video-change latency work: mpv moved to a dedicated worker thread, the
+pre-picked `pending` video is primed with `--first-video` before the supervisor's first
+`play`, and a video change is a 200 ms crossfade instead of a gradient dip
+(`docs/ARCHITECTURE.md` 5c, `docs/DECISIONS.md` 2026-12-03).
+
+1. **Headless regression** (`[S]`, already run by the agent). `just playback-check` builds
+   the supervisor and renderer and runs `tests/playback-check.sh` in the headless
+   compositor. It seeds a `pending`, then runs a three-clip random playlist with
+   `QGREET_FRAME_TRACE=1` and checks the primed start, the crossfade blend and the absence
+   of any visible frame with no video. Success is
+
+   ```
+   playback analysis: frames=353 visible=335 gap=0 max_mix=1.000 rising=13 (first_frame_ms=427)
+   OK: primed start, 7 crossfades, no gradient gap, all clips played and ended
+   ```
+
+   This runs on llvmpipe, so `first_frame_ms` here is not hardware-representative; the
+   deterministic assertions are the primed order, `gap=0` and the rising `video_mix`.
+
+2. **Hardware startup frame** (`[U]`; windowed, safe). The 150 ms target is a hardware
+   number; llvmpipe startup is ~400-800 ms and tells us nothing about it. On the real GPU,
+   run the release build twice against the real library, once with an emptied Mesa shader
+   cache, and record the first frame:
+
+   ```
+   just build
+   QGREET_FRAME_STATS=1 XDG_CACHE_HOME="$PWD/.dev/cache-cold" \
+     XDG_STATE_HOME="$PWD/.dev/state" QGREET_CONFIG="$PWD/dev/config.real.json" \
+     QGREET_DRY_VOLUME=1 ./target/release/qgreetd --windowed 2>&1 | tee /tmp/qgreet-cold.log
+   QGREET_FRAME_STATS=1 XDG_CACHE_HOME="$PWD/.dev/cache" \
+     XDG_STATE_HOME="$PWD/.dev/state" QGREET_CONFIG="$PWD/dev/config.real.json" \
+     QGREET_DRY_VOLUME=1 ./target/release/qgreetd --windowed 2>&1 | tee /tmp/qgreet-warm.log
+   grep -E 'pending check|priming the first video|first frame presented|video started' \
+     /tmp/qgreet-warm.log
+   ```
+
+   Expected: `pending check pending_valid=true reason=ok`, then `priming the first video`
+   **before** the first `video started serial=1` (the renderer loads the clip during
+   Wayland setup, not after the scan/hello/play round trip). Target `first_frame_ms <= 150`
+   on the warm run; report both runs' `first_frame_ms` and the `video started` line so the
+   owner can see how much of it is Mesa's shader compile. Slow first-run numbers are
+   shader-cache-cold, not a regression.
+
+3. **Seamless switch** (`[U]`; windowed, safe). Play a playlist with short clips and watch
+   at least three changes (audio on, if the owner's config allows it):
+
+   ```
+   tmp=$(mktemp --suffix=.json)
+   jq '. + {mode: "random", playback: 1,
+            videoDirectory: ["'"$HOME"'/qSets/qGreet"]}' \
+     dev/config.real.json > "$tmp"
+   QGREET_FRAME_TRACE=1 QGREET_CONFIG="$tmp" QGREET_DRY_VOLUME=1 \
+     XDG_STATE_HOME="$PWD/.dev/state" XDG_CACHE_HOME="$PWD/.dev/cache" \
+     cargo run -q -p qgreetd -- --windowed 2>&1 | tee /tmp/qgreet-switch.log
+   ```
+
+   Expect no gradient frame between clips (the old frame holds until the new one is
+   fenced), a 200 ms blend, and no visible stall or pop. The log shows, per change,
+   `crossfade started (200 ms)` then `crossfade finished; slot retired`; the frame traces
+   in between carry `video_next=true` and a rising `video_mix`. Report the first few frame
+   traces around one `video started serial=N`. If audio is enabled, confirm it does not
+   restart, stutter or unmute early at the change.
+
+4. **Poster default** (`[U]`; windowed, safe). `poster` now defaults to `false`
+   (`docs/CONFIG.md`), so a fresh `dev/config.real.json` without a `poster` key must not
+   pass `--poster`/`--cache-dir` and must not flash a different video before the primed
+   one. Confirm the renderer log has no `poster loaded` and that startup goes straight to
+   the primed video. Then set `"poster": true` and confirm the poster is still captured
+   from the **published** frame (the incoming one during a crossfade) and dissolves into
+   the live video as before.

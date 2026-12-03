@@ -33,8 +33,10 @@ Every message has `"type"`. Field names are camelCase. The Rust types live in `q
 
 ## Renderer command line
 
-`qgreet-render [--ipc-fd N] [--windowed] [--poster PATH] [--cache-dir DIR] [--video PATH]... [--loops N] [--alpha-check]`.
-`--poster` and `--cache-dir` are set by the supervisor (architecture 5b); `--video`/`--loops`
+`qgreet-render [--ipc-fd N] [--windowed] [--poster PATH] [--cache-dir DIR] [--first-video PATH] [--video PATH]... [--loops N] [--alpha-check]`.
+`--poster` and `--cache-dir` are set by the supervisor (architecture 5b); `--first-video`
+is the validated `pending` video the renderer starts before the supervisor's first `play`
+(architecture 5c); `--video`/`--loops`
 are for standalone mode only. `--no-ui`, `--no-blur` and `--no-title` are dev/evidence flags,
 standalone only: they draw the video with no card (a no-UI baseline for pixel tests), force
 `blur:false`, and hide the video title; with `--ipc-fd` they are logged and ignored, because

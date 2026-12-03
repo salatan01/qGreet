@@ -72,9 +72,9 @@ CI check: `cargo tree -p qgreetd | grep -E 'wayland|glutin|glow|mpv|cosmic'` mus
 ## 5. Renderer design
 
 **Event loop**: `calloop` with sources for the Wayland connection, the IPC socket, an
-eventfd that mpv's update callback signals, and timers (clock tick, heartbeat). It renders
-only when something changed (new video frame, running animation, new text), driven by
-`wl_surface.frame` callbacks.
+eventfd that the video worker signals, and timers (clock tick, heartbeat). It renders
+only when something changed (new video frame, running crossfade/animation, new text),
+driven by `wl_surface.frame` callbacks.
 
 **Windows**: one `zwlr_layer_surface_v1` per selected monitor, layer `overlay`, anchored to
 all edges, exclusive zone -1, keyboard interactivity `exclusive`, namespace `qgreet`.
@@ -98,19 +98,17 @@ as sharp as at 1x. **[call]**
 GL 3.3 core, whichever the driver offers; `glow` for calls. mpv's render API supports
 OpenGL only, which is why wgpu/Vulkan are not used. **[call]**
 
-**Video**: a single `libmpv2` handle. Options: `vo=libmpv`, `hwdec=<config, default
+**Video**: a dedicated worker thread owns every `libmpv2` and video-GL call; the UI thread
+never touches mpv (section 5c). Each player uses `vo=libmpv`, `hwdec=<config, default
 auto-safe>`, `gpu-api=opengl`, `audio-display=no`, `terminal=no`, `input-default-bindings=no`,
-`input-vo-keyboard=no`, `osc=no`, `loop-file=<n-1 | inf>` per the play count. Pass
-`MPV_RENDER_PARAM_WL_DISPLAY` so VAAPI/EGL zero-copy interop works. mpv renders each new
-frame into one shared FBO texture; every output draws that texture cover-fitted. The video
-fragment shader outputs `vec4(rgb, u_alpha)` and ignores the texture's own alpha: the
-window is opaque and only the fade/dip uniform may make the video translucent. If sharing
-the texture across contexts proves impossible on some driver, fall back to one mpv handle
-per output with audio on the primary only (drift accepted); log it loudly. Gapless: keep the
-next file preloaded as the second playlist entry. Audio: renderer starts with `mute=yes`
-and only unmutes (with a short volume ramp) when the supervisor sends `Audio{enabled:true}`.
-Changing video: v1 is a 350 ms dip (shader alpha through the gradient); true crossfade is a
-non-goal for v1. **[call]**
+`input-vo-keyboard=no`, `osc=no`, `loop-file=<n-1 | inf>` per the play count, no cache and
+the cheapest scaler, and passes `MPV_RENDER_PARAM_WL_DISPLAY` so VAAPI/EGL zero-copy interop
+works. mpv renders into a shared FBO texture; every output draws the published texture
+cover-fitted. The video fragment shader outputs `vec4(rgb, u_alpha)` and ignores the
+texture's own alpha: the window is opaque and only the fade uniform may make the video
+translucent. Audio: the renderer starts with `mute=yes` and only unmutes (with a short
+volume ramp) when the supervisor sends `Audio{enabled:true}`. The first video keeps the
+350 ms entrance dip; a later change is a 200 ms crossfade (5c). **[call]**
 
 **Frosted glass**: per output, per frame, only for the card rectangle plus padding:
 1. copy the video-texture region behind the card to a texture at 1/2 size,
@@ -174,10 +172,11 @@ video once mpv has its first frame (150 ms dissolve; the card animation does not
   `qgreet-proto::poster`): magic `QGP1`, u32 width, u32 height, raw RGBA8 (row-major, top
   row first). Size: 640 px wide, aspect preserved (about 0.9 MB for 16:9). Written
   atomically (temp file, rename).
-- **Capture**: on `started`, if no valid poster exists for that video, the renderer reads
-  back the shared video texture (frame at t ~ 0) downscaled on the GPU to 640 px wide, from
-  a pixel-pack buffer so the render thread never stalls, and writes the file on a helper
-  thread. Failure to capture or write is logged once and ignored.
+- **Capture**: on `started`, if no valid poster exists for that video, the renderer blits the
+  **published** video texture (the worker's fenced frame; the incoming one during a
+  crossfade) downscaled on the GPU to 640 px wide, reads it back through a pixel-pack buffer
+  so the render thread never stalls, and writes the file on a helper thread. Failure to
+  capture or write is logged once and ignored.
 - **Use**: the supervisor passes `--poster PATH` (the pre-picked video's poster, only if the
   file exists) and `--cache-dir PATH` when spawning the renderer. The renderer loads the file
   before its first frame, draws it cover-fitted (bilinear) instead of the gradient. A missing,
@@ -185,8 +184,50 @@ video once mpv has its first frame (150 ms dissolve; the card animation does not
 - **Cache cap**: `posterCacheMb` (default 64). On every write the supervisor-owned cleanup
   (run at start, in the scan thread) deletes least-recently-modified posters beyond the
   cap and posters whose video no longer exists.
-- Off switch: `poster: false`. It never delays or blocks anything: all of it is optional
-  and every failure degrades to the plain gradient start.
+- Off switch: `poster: false`, now the default (see DECISIONS 2026-12-03): the renderer
+  primes the pre-picked video itself, so the poster is no longer needed for a quick start.
+  It never delays or blocks anything: all of it is optional and every failure degrades to
+  the plain gradient start.
+
+### 5c. Video worker and changes
+
+**Ownership.** `Video::new` spawns one `video-worker` thread. It creates two mpv players
+(slots), a render context for each in the greeter's EGL share group, and a fenced,
+double-buffered FBO pair per slot. Slot 0 is created first and the primed first video is
+loaded before slot 1 is created, so the second player's startup is off the critical path.
+All mpv commands, events, `render`, FBO creation and fence waits happen on that thread; the
+UI thread only sends commands and reads the `Published` struct under a mutex.
+
+**Published frames.** A slot renders only when mpv's update callback armed it. The worker
+renders into the back FBO, inserts a GL fence, and sets `pending_publish`; `poll_publishes`
+waits with a zero timeout and only then flips `front` and updates `Published`. The UI never
+samples a texture that is still being written. The outgoing texture stays published for a
+fade plus an 80 ms grace after a crossfade, so a frame the UI already read is not
+rewritten under it.
+
+**First video.** The supervisor passes `--first-video PATH` when the history's `pending`
+still exists, is in the current source set and is still unplayed. The renderer sends that to
+the worker immediately, before Wayland setup and before the supervisor's `play`. The
+worker marks it `primed`/`awaiting_serial`: it plays and publishes frames but withholds the
+`started` event until the supervisor's `play` adopts it, so a change is never mistaken for
+the first video. A stale `pending` is only wasted preload work, never a wrong play; when
+the supervisor's `play` differs, it replaces the primed file.
+
+**Changes.** `play` carries the file after the requested one (`next`). The worker preloads it
+paused in the idle slot, steps one frame, and waits for it to be fenced. When the
+supervisor asks for that file, the worker adopts the preloaded slot (no reload). If the old
+video is still visible, the UI fades the new frame over the old one for 200 ms
+(`video::worker::CROSSFADE`), driven by the frame-callback clock; the old slot is retired
+after the fade and the following `next` is preloaded in its place. End-of-file hands over to
+the preloaded slot immediately and the following `play` adopts it (serial 0 -> serial N)
+without restarting the file. There is never a visible gradient frame between videos: the
+old frame stays until the new frame is fenced. The first video still uses the entrance dip.
+
+**Failure.** A broken file, decoder or render is an event, never a panic: while a slot is
+playing an `END_FILE` error reports `failed` for that serial; a failed preload is reported
+when its `play` adopts it (serial 0 never looks like the current video failed). A 4 s
+watchdog on the playing slot does the same. `Play` failures keep the last published frame;
+the supervisor advances as usual.
 
 ## 6. Supervisor design
 

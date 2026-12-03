@@ -45,7 +45,7 @@ The supervisor watches the config directory (inotify, 300 ms debounce). All keys
 | `userName` | string or null | `null` | shown name; `null` = login name (`$USER`, then passwd entry) |
 | `timeFormat` | string | `"%H:%M"` | chrono/strftime format |
 | `dateFormat` | string | `"%A, %-d %B"` | chrono/strftime format |
-| `poster` | bool | `true` | instant-start poster (docs/ARCHITECTURE.md 5b) |
+| `poster` | bool | `false` | instant-start poster (docs/ARCHITECTURE.md 5b); off because the renderer now primes the video |
 | `posterCacheMb` | int 8-1024 | `64` | size cap of the poster cache |
 | `blur` | bool | `true` | frosted-glass blur; `false` = tinted translucent card only (low-end GPUs) |
 | `showTitle` | bool | `true` | draw the cleaned video filename in the bottom-left corner; `false` = video and card only |
