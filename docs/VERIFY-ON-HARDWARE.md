@@ -142,6 +142,29 @@ just dev
    (`wp_fractional_scale_v1` + `wp_viewport`, see the UI-pass check below), so text and
    video should be as sharp as native apps; judge that against the niri bar.
 
+## Real-session overlay smoke test (`[U]`; do not run from an agent)
+
+This target intentionally creates the real layer-shell overlay over the current Niri
+session. Run only when ready to test it. It uses `dev/config.real.json`, forces
+`audio=false` and `volume=null`, keeps `QGREET_DRY_VOLUME=1`, writes the effective config
+under `.dev/`, and sets `maxLifetimeSec=45`. An outer 50-second timeout is an independent
+backstop. It is not a hardware-verification box to tick until the owner has run it.
+
+```
+just dev-overlay
+```
+
+The recipe prints this before starting:
+
+```
+Overlay test: Enter or swipe unlocks, auto-exit in 45 s, emergency: Ctrl+Alt+F2 then `just panic`
+```
+
+Verify Enter or swipe exits cleanly, and if no input is accepted the overlay exits by itself
+within 45 seconds (the outer timeout stops the process by 50 seconds). Do not edit out either
+time limit. If anything grabs the screen unexpectedly, switch to tty with Ctrl+Alt+F2 and run
+`just panic`.
+
 ## UI pass - fluid pacing and 1.25 sharpness (before M6)
 
 Owner asked for two things on the real panel (eDP-1, niri `scale 1.25`, 1920x1080 @60):

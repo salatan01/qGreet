@@ -44,6 +44,13 @@ dev: fixtures
 dev-real:
     @mkdir -p "$PWD/.dev/cache"
     QGREET_CONFIG="$PWD/dev/config.real.json" QGREET_FRAME_STATS=1 XDG_CACHE_HOME="$PWD/.dev/cache" just dev
+# WARNING: this deliberately creates a real overlay on the current session. The 45 s config
+# lifetime is backed by an outer 50 s timeout; never remove either safety limit.
+dev-overlay:
+    @echo 'Overlay test: Enter or swipe unlocks, auto-exit in 45 s, emergency: Ctrl+Alt+F2 then `just panic`'
+    @mkdir -p "$PWD/.dev/cache"
+    @jq '. + {audio: false, volume: null, maxLifetimeSec: 45}' dev/config.real.json > .dev/config.overlay.json
+    timeout --signal=TERM --kill-after=2s 50s env QGREET_DRY_VOLUME=1 QGREET_CONFIG="$PWD/.dev/config.overlay.json" XDG_STATE_HOME="$PWD/.dev/state" XDG_CACHE_HOME="$PWD/.dev/cache" cargo run -q -p qgreetd
 
 # nix
 nix-check:
