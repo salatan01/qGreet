@@ -84,6 +84,27 @@ impl TextShaper {
         font_system.db_mut().set_sans_serif_family(FALLBACK_FAMILY);
     }
 
+    /// Shape `text` and return its advance width without rasterising it. Used to
+    /// ellipsize a title to the available width; `None` for empty/nonsensical
+    /// input.
+    pub fn measure(&mut self, text: &str, size: f32, weight: Weight) -> Option<f32> {
+        if text.trim().is_empty() || !size.is_finite() || size <= 0.0 {
+            return None;
+        }
+        let metrics = Metrics::new(size, size * LINE_HEIGHT);
+        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        buffer.set_size(None, None);
+        let attrs = Attrs::new().family(Family::SansSerif).weight(weight);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        let width = buffer
+            .layout_runs()
+            .filter(|run| !run.glyphs.is_empty())
+            .map(|run| run.line_w)
+            .fold(0.0_f32, f32::max);
+        if width.is_finite() { Some(width) } else { None }
+    }
+
     /// Shape `text` and composite its glyphs into one R8 bitmap. `None` for
     /// empty/whitespace text or a nonsensical size; the caller simply draws
     /// nothing.

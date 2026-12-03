@@ -24,7 +24,7 @@ The supervisor watches the config directory (inotify, 300 ms debounce). All keys
 | `videoDirectory`, `recursive` | rescan, fresh bag, **immediate** switch (new `play`, with the dip), also when `playback` is 0 |
 | `mode`, `fixedFile`, `playback` | applies from the next pick (switching to `fixed` plays immediately) |
 | `volume`, `unmuteOnStart` | volume is re-applied immediately |
-| UI keys (`userName`, `timeFormat`, `dateFormat`, `blur`, `unlockThreshold`, `monitors`, `hwdec`...) | pushed to the renderer; `hwdec` applies to the next video |
+| UI keys (`userName`, `timeFormat`, `dateFormat`, `blur`, `showTitle`, `unlockThreshold`, `monitors`, `hwdec`...) | pushed to the renderer; `hwdec` applies to the next video |
 | `theme` | reserved, ignored in v0.3 |
 
 ## Keys
@@ -48,6 +48,7 @@ The supervisor watches the config directory (inotify, 300 ms debounce). All keys
 | `poster` | bool | `true` | instant-start poster (docs/ARCHITECTURE.md 5b) |
 | `posterCacheMb` | int 8-1024 | `64` | size cap of the poster cache |
 | `blur` | bool | `true` | frosted-glass blur; `false` = tinted translucent card only (low-end GPUs) |
+| `showTitle` | bool | `true` | draw the cleaned video filename in the bottom-left corner; `false` = video and card only |
 | `unlockThreshold` | float 0.05-0.8 | `0.2` | drag distance, as a fraction of screen height, that unlocks |
 | `maxLifetimeSec` | int >= 0 | `0` | `0` = never; otherwise unlock automatically after this long |
 | `logLevel` | `"error"`..`"trace"` | `"info"` | `RUST_LOG` overrides |
@@ -55,6 +56,10 @@ The supervisor watches the config directory (inotify, 300 ms debounce). All keys
 
 Not configurable on purpose: hiding the cursor (always hidden), unlock keys
 (Enter, KP_Enter, Space, Up), fail-open policy.
+
+`showTitle` uses the video's basename without its last extension, `_` as a space, and
+collapses whitespace. Hidden files and names that reduce to nothing show no title. Long
+titles are cut at 40 % of the output width with a single `…` at a UTF-8 cluster boundary.
 
 ## Example (user file)
 

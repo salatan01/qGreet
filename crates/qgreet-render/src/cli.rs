@@ -26,6 +26,9 @@ pub struct Args {
     /// Dev/evidence only: standalone `blur:false` (the supervisor owns the real
     /// value). Ignored with `--ipc-fd`.
     pub no_blur: bool,
+    /// Dev/evidence only: standalone `showTitle:false` for a no-title baseline.
+    /// Ignored with `--ipc-fd`.
+    pub no_title: bool,
 }
 
 impl Args {
@@ -91,6 +94,10 @@ impl Args {
                 }
                 "--no-blur" => {
                     args.no_blur = true;
+                    index += 1;
+                }
+                "--no-title" => {
+                    args.no_title = true;
                     index += 1;
                 }
                 other => {
@@ -168,9 +175,11 @@ mod tests {
         let plain = parse(&["--video", "/a.mp4"]);
         assert!(!plain.no_ui);
         assert!(!plain.no_blur);
-        let dev = parse(&["--no-ui", "--no-blur"]);
+        assert!(!plain.no_title);
+        let dev = parse(&["--no-ui", "--no-blur", "--no-title"]);
         assert!(dev.no_ui);
         assert!(dev.no_blur);
+        assert!(dev.no_title);
     }
 
     #[test]

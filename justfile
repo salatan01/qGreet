@@ -36,6 +36,10 @@ shot name="t4": fixtures
 # same, but on a headless sway (CI / sandbox, no display to nest into)
 shot-ci name="t4": fixtures
     scripts/headless.sh --shot shots/{{name}}.png --after 4 -- timeout 8 cargo run -q -p qgreet-render -- --windowed
+# title/no-title pixel identity at scale 1 and 1.25; refreshes docs/screens evidence
+title-visual: fixtures
+    cargo build -q -p qgreet-render
+    tests/title-visual.sh --screens docs/screens
 # run the whole thing (supervisor + renderer) windowed on the CURRENT desktop, volume untouched
 dev: fixtures
     cargo run -q -p qgreetd -- --windowed

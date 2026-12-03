@@ -1251,6 +1251,10 @@ pub(crate) struct Scene {
     /// Highlight, avatar, chevron and (for `blur: false`) the tinted card.
     pub shapes: Vec<ShapeDraw>,
     pub texts: Vec<TextDraw>,
+    /// The video title layer. It is deliberately outside `apply_visual`: the
+    /// card transform moves and scales the card only, while the title fades with
+    /// the card's opacity.
+    pub titles: Vec<TextDraw>,
 }
 
 impl Scene {
@@ -1692,6 +1696,7 @@ impl SurfaceGl {
                     self.draw_shape(shape, viewport);
                 }
                 self.draw_texts(&scene.texts, viewport);
+                self.draw_texts(&scene.titles, viewport);
             }
 
             self.gl.bind_vertex_array(None);

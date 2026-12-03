@@ -69,6 +69,9 @@ enum Phase {
 pub(crate) struct Animate {
     phase: Phase,
     threshold: f32,
+    /// When the entrance started; kept after `Phase::Entrance` ends so timed
+    /// extras (the video title) can finish fading in.
+    entrance_start: Option<f64>,
 }
 
 impl Default for Animate {
@@ -82,6 +85,7 @@ impl Animate {
         Self {
             phase: Phase::Waiting,
             threshold: 1.0,
+            entrance_start: None,
         }
     }
 
@@ -90,6 +94,17 @@ impl Animate {
     pub(crate) fn begin_entrance(&mut self, now: f64) {
         if matches!(self.phase, Phase::Waiting) {
             self.phase = Phase::Entrance { start: now };
+            self.entrance_start = Some(now);
+        }
+    }
+
+    /// Elapsed entrance time over `ENTRANCE_SECONDS`. It keeps growing past 1
+    /// after the entrance lands in `Idle`, so a delayed extra (the title fade)
+    /// still has a clock to follow.
+    pub(crate) fn entrance_progress(&self, now: f64) -> f32 {
+        match self.entrance_start {
+            Some(start) => (((now - start) / theme::ENTRANCE_SECONDS).max(0.0)) as f32,
+            None => 0.0,
         }
     }
 
@@ -353,6 +368,19 @@ mod tests {
             1.0
         );
         assert!(!animation.is_animating());
+    }
+
+    #[test]
+    fn the_entrance_progress_keeps_growing_after_the_card_lands() {
+        let mut animation = Animate::new();
+        assert_eq!(animation.entrance_progress(5.0), 0.0);
+        animation.begin_entrance(10.0);
+        assert!(
+            (animation.entrance_progress(10.0 + theme::ENTRANCE_SECONDS * 0.5) - 0.5).abs() < 0.001
+        );
+        animation.update(10.0 + theme::ENTRANCE_SECONDS);
+        assert!((animation.entrance_progress(10.0 + theme::ENTRANCE_SECONDS) - 1.0).abs() < 0.001);
+        assert!(animation.entrance_progress(10.0 + theme::ENTRANCE_SECONDS * 2.0) > 1.9);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::gl::{Gl, GlassDraw, Quad, Scene, ShapeDraw, TextDraw};
 use crate::ui::text::TextShaper;
 use crate::ui::theme::{
     self, AVATAR_FILL, AVATAR_RING, BORDER, Layout, SHADOW_COLOR, TEXT_MUTED, TEXT_PRIMARY,
-    TOP_HIGHLIGHT,
+    TITLE_COLOR, TITLE_SHADOW_COLOR, TITLE_SHADOW_OFFSETS, TOP_HIGHLIGHT,
 };
 
 /// The fixed runs on the card. The role plus the device font size and weight
@@ -27,6 +27,7 @@ enum Role {
     Avatar,
     Name,
     Hint,
+    Title,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,6 +35,9 @@ struct CacheKey {
     role: Role,
     size_tenths: u32,
     weight: u16,
+    /// Distinguishes title runs by cleaned text and available width. Other
+    /// roles keep zero: their text replacement is transactional in one slot.
+    variant: u64,
 }
 
 impl CacheKey {
@@ -42,8 +46,55 @@ impl CacheKey {
             role,
             size_tenths: (size * 10.0).round().max(1.0) as u32,
             weight: weight.0,
+            variant: 0,
         }
     }
+
+    fn title(text: &str, size: f32, weight: Weight, max_width: f32) -> Self {
+        Self {
+            role: Role::Title,
+            size_tenths: (size * 10.0).round().max(1.0) as u32,
+            weight: weight.0,
+            variant: Self::title_variant(text, max_width),
+        }
+    }
+
+    fn title_variant(text: &str, max_width: f32) -> u64 {
+        // FNV-1a: deterministic between runs and cheap for a short filename.
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in text.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        let width = if max_width.is_finite() {
+            (max_width.max(0.0) * 10.0).round()
+        } else {
+            0.0
+        };
+        hash ^= width as u64;
+        hash.wrapping_mul(0x100_0000_01b3)
+    }
+}
+
+/// The title shown now and the next one that was prewarmed for a video change.
+#[derive(Debug, Default)]
+struct TitleState {
+    current: Option<String>,
+    pending: Option<String>,
+    /// A new value (including "no title") is waiting for the swap. Without
+    /// this, `pending: None` could not be told apart from "nothing pending".
+    pending_change: bool,
+    /// Every output cache key the pending title was prepared for, and the ones
+    /// whose upload succeeded. The swap waits for all of them, so a multi-output
+    /// setup cannot promote a title that is still missing on one pane.
+    pending_targets: Vec<CacheKey>,
+    pending_ready_keys: Vec<CacheKey>,
+    /// Cache variants to keep after a swap; one per output width/scale.
+    current_variants: Vec<u64>,
+    pending_variants: Vec<u64>,
+    /// The ellipsized presentation already measured for a title cache key. A
+    /// steady frame must not reshape the title just to measure it again.
+    forms: HashMap<CacheKey, String>,
 }
 
 /// One shaped run: the text it came from, its coverage, and its texture once
@@ -75,7 +126,7 @@ struct RunDraw {
 
 /// The two texture operations `Card` needs. Production uses [`Gl`]; tests use
 /// a fake so prewarming can be checked without an EGL context.
-trait TextBackend {
+pub(crate) trait TextBackend {
     fn upload_alpha(
         &mut self,
         width: u32,
@@ -114,6 +165,9 @@ pub(crate) struct Card {
     date_format: String,
     /// `false` keeps the tint-only card; the blur pass reads this too (T5).
     pub(crate) blur: bool,
+    /// `showTitle`: draw the separate video-title layer.
+    show_title: bool,
+    title: TitleState,
     /// How many runs the shaper produced; the clock test watches this.
     rasterisations: usize,
     /// Set when the clock run was re-shaped, read once by the frame stats so a
@@ -150,6 +204,8 @@ impl Card {
             time_format: theme::DEFAULT_TIME_FORMAT.to_owned(),
             date_format: theme::DEFAULT_DATE_FORMAT.to_owned(),
             blur: true,
+            show_title: true,
+            title: TitleState::default(),
             rasterisations: 0,
             clock_rasterised: false,
             uploads: 0,
@@ -163,6 +219,17 @@ impl Card {
         self.time_format.clone_from(&ui.time_format);
         self.date_format.clone_from(&ui.date_format);
         self.blur = ui.blur;
+        self.show_title = ui.show_title;
+    }
+
+    pub(crate) fn show_title(&self) -> bool {
+        self.show_title
+    }
+
+    /// Standalone dev/evidence switch (`--no-title`); the supervisor owns the
+    /// real value through `showTitle`.
+    pub(crate) fn set_show_title(&mut self, show: bool) {
+        self.show_title = show;
     }
 
     /// Number of runs shaped so far. Only the tests read it.
@@ -184,6 +251,199 @@ impl Card {
     /// Cumulative count of text textures uploaded since startup.
     pub(crate) fn uploads(&self) -> u64 {
         self.uploads
+    }
+
+    /// Set the title for the video that is about to play. The old title stays
+    /// active until [`Self::swap_title`] at the dip midpoint.
+    pub(crate) fn request_title(&mut self, path: Option<&str>) {
+        let next = path
+            .map(crate::ui::title::clean_title)
+            .filter(|title| !title.is_empty());
+        if next == self.title.current {
+            self.title.pending = None;
+            self.title.pending_change = false;
+            self.title.pending_targets.clear();
+            self.title.pending_ready_keys.clear();
+            self.title.pending_variants.clear();
+            self.prune_title_cache();
+            return;
+        }
+        if next == self.title.pending && self.title.pending_change {
+            return;
+        }
+        self.title.pending = next;
+        self.title.pending_change = true;
+        self.title.pending_targets.clear();
+        self.title.pending_ready_keys.clear();
+        self.title.pending_variants.clear();
+        self.prune_title_cache();
+    }
+
+    /// Shape and upload the current and pending titles for one output before a
+    /// fade starts. A failed upload leaves the key out of the ready set, so the
+    /// old title stays visible and the next draw retries.
+    pub(crate) fn prepare_title(
+        &mut self,
+        backend: &mut (impl TextBackend + ?Sized),
+        size_px: (u32, u32),
+        scale: f32,
+    ) {
+        if !self.show_title {
+            return;
+        }
+        let scale = clean_scale(scale);
+        let layout = Layout::new(size_px.0 as f32 / scale, size_px.1 as f32 / scale);
+        if let Some(current) = self.title.current.clone() {
+            let _ = self.title_run_for_layout(backend, &current, &layout, scale);
+        }
+        if let Some(pending) = self.title.pending.clone() {
+            let key = CacheKey::title(
+                &pending,
+                layout.title_size * scale,
+                Weight::NORMAL,
+                layout.title_max_width,
+            );
+            push_unique_key(&mut self.title.pending_targets, key);
+            if self
+                .title_run_for_layout(backend, &pending, &layout, scale)
+                .is_some()
+            {
+                push_unique_key(&mut self.title.pending_ready_keys, key);
+            }
+        }
+    }
+
+    /// Promote the prewarmed pending title after the dip has faded the old one
+    /// out. Returns false while any output's replacement is not uploaded, so the
+    /// caller can retry without showing a missing title.
+    pub(crate) fn swap_title(&mut self) -> bool {
+        if !self.title.pending_change {
+            return true;
+        }
+        if self.title.pending.is_some() {
+            let all_ready = !self.title.pending_targets.is_empty()
+                && self
+                    .title
+                    .pending_targets
+                    .iter()
+                    .all(|key| self.title.pending_ready_keys.contains(key));
+            if !all_ready {
+                return false;
+            }
+        }
+        self.title.current = self.title.pending.take();
+        self.title.pending_change = false;
+        self.title.pending_targets.clear();
+        self.title.pending_ready_keys.clear();
+        self.title.current_variants = std::mem::take(&mut self.title.pending_variants);
+        self.prune_title_cache();
+        true
+    }
+
+    /// Add the current title, its shadow copies and nothing else. The title is
+    /// already in physical pixels and is not part of the card transform.
+    pub(crate) fn add_title(
+        &mut self,
+        scene: &mut Scene,
+        backend: &mut (impl TextBackend + ?Sized),
+        size_px: (u32, u32),
+        scale: f32,
+        opacity: f32,
+    ) {
+        if !self.show_title || opacity <= 0.0 {
+            return;
+        }
+        let Some(cleaned) = self.title.current.clone() else {
+            return;
+        };
+        let scale = clean_scale(scale);
+        let layout = Layout::new(size_px.0 as f32 / scale, size_px.1 as f32 / scale);
+        let Some(run) = self.title_run_for_layout(backend, &cleaned, &layout, scale) else {
+            return;
+        };
+        let alpha = opacity.clamp(0.0, 1.0);
+        let x = layout.margin * scale;
+        let y = layout.margin * scale;
+        let mut shadow = TITLE_SHADOW_COLOR;
+        shadow.a *= alpha;
+        for (dx, dy) in TITLE_SHADOW_OFFSETS {
+            scene.titles.push(TextDraw {
+                quad: Quad::rect(x + dx * scale, y + dy * scale, run.width, run.height),
+                texture: run.texture,
+                color: shadow,
+            });
+        }
+        let mut color = TITLE_COLOR;
+        color.a *= alpha;
+        scene.titles.push(TextDraw {
+            quad: Quad::rect(x, y, run.width, run.height),
+            texture: run.texture,
+            color,
+        });
+    }
+
+    fn title_run_for_layout(
+        &mut self,
+        backend: &mut (impl TextBackend + ?Sized),
+        cleaned: &str,
+        layout: &Layout,
+        scale: f32,
+    ) -> Option<RunDraw> {
+        let max_width = layout.title_max_width;
+        let size = layout.title_size * scale;
+        let weight = Weight::NORMAL;
+        let key = CacheKey::title(cleaned, size, weight, max_width);
+        let variant = key.variant;
+        if self.title.current.as_deref() == Some(cleaned) {
+            push_unique(&mut self.title.current_variants, variant);
+        }
+        if self.title.pending.as_deref() == Some(cleaned) {
+            push_unique(&mut self.title.pending_variants, variant);
+        }
+        let displayed = match self.title.forms.get(&key) {
+            Some(displayed) => displayed.clone(),
+            None => {
+                let displayed = self.ellipsized_title(cleaned, layout);
+                self.title.forms.insert(key, displayed.clone());
+                displayed
+            }
+        };
+        self.run_title(backend, cleaned, &displayed, size, weight, max_width)
+    }
+
+    fn ellipsized_title(&mut self, cleaned: &str, layout: &Layout) -> String {
+        let size = layout.title_size;
+        let max_width = layout.title_max_width;
+        let shaper = &mut self.shaper;
+        crate::ui::title::ellipsize_title(cleaned, max_width, |candidate| {
+            shaper
+                .measure(candidate, size, Weight::NORMAL)
+                .unwrap_or(0.0)
+        })
+    }
+
+    fn prune_title_cache(&mut self) {
+        let keep = self
+            .title
+            .current_variants
+            .iter()
+            .chain(self.title.pending_variants.iter())
+            .copied()
+            .collect::<Vec<_>>();
+        self.title
+            .forms
+            .retain(|key, _| keep.contains(&key.variant));
+        let mut retired = Vec::new();
+        self.cache.retain(|key, run| {
+            if key.role != Role::Title || keep.contains(&key.variant) {
+                return true;
+            }
+            if let Some(texture) = run.texture.take() {
+                retired.push(texture);
+            }
+            false
+        });
+        self.pending_delete.extend(retired);
     }
 
     /// Rasterize and upload the configured card runs before the entrance begins.
@@ -497,8 +757,50 @@ impl Card {
         })
     }
 
+    fn run_title(
+        &mut self,
+        backend: &mut (impl TextBackend + ?Sized),
+        cleaned: &str,
+        displayed: &str,
+        size: f32,
+        weight: Weight,
+        max_width: f32,
+    ) -> Option<RunDraw> {
+        let key = CacheKey::title(cleaned, size, weight, max_width);
+        self.run_key(
+            key,
+            Role::Title,
+            displayed,
+            size,
+            weight,
+            |width, height, data| match backend.upload_alpha(width, height, data) {
+                Ok(texture) => Some(texture),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot upload the title; keeping the previous title");
+                    None
+                }
+            },
+        )
+    }
+
     fn run_with<F>(
         &mut self,
+        role: Role,
+        text: &str,
+        size: f32,
+        weight: Weight,
+        upload: F,
+    ) -> Option<RunDraw>
+    where
+        F: FnMut(u32, u32, &[u8]) -> Option<glow::Texture>,
+    {
+        let key = CacheKey::new(role, size, weight);
+        self.run_key(key, role, text, size, weight, upload)
+    }
+
+    fn run_key<F>(
+        &mut self,
+        key: CacheKey,
         role: Role,
         text: &str,
         size: f32,
@@ -508,7 +810,7 @@ impl Card {
     where
         F: FnMut(u32, u32, &[u8]) -> Option<glow::Texture>,
     {
-        let key = self.ensure(role, text, size, weight)?;
+        let key = self.ensure_with_key(key, role, text, size, weight)?;
         let pending = self.cache.get_mut(&key)?.pending.take();
         let mut attempted = false;
         if let Some((next_text, next_raster)) = pending {
@@ -550,11 +852,53 @@ impl Card {
 
     /// Shape and cache `text` for `role` when it changed. GL-free so the cache
     /// behaviour is unit-testable; any replaced texture is queued for deletion.
+    #[cfg(test)]
     fn ensure(&mut self, role: Role, text: &str, size: f32, weight: Weight) -> Option<CacheKey> {
+        let key = CacheKey::new(role, size, weight);
+        self.ensure_with_key(key, role, text, size, weight)
+    }
+
+    /// Shape and cache `text` for `role` when it changed. GL-free so the cache
+    /// behaviour is unit-testable; any replaced texture is queued for deletion.
+    fn ensure_with_key(
+        &mut self,
+        key: CacheKey,
+        role: Role,
+        text: &str,
+        size: f32,
+        weight: Weight,
+    ) -> Option<CacheKey> {
         if text.trim().is_empty() || !size.is_finite() || size <= 0.0 {
             return None;
         }
-        let key = CacheKey::new(role, size, weight);
+        if role == Role::Title {
+            // A title key already identifies the exact cleaned text and width;
+            // the cached run is the ellipsized presentation of it. Keep it in
+            // one slot so a video change can be prewarmed before it is shown.
+            // The variant is a 64-bit hash: verify the stored text so a
+            // collision can never show the wrong filename's texture.
+            if self.cache.get(&key).is_some_and(|run| run.text != text)
+                && let Some(mut stale) = self.cache.remove(&key)
+                && let Some(texture) = stale.texture.take()
+            {
+                self.pending_delete.push(texture);
+            }
+            if !self.cache.contains_key(&key) {
+                let raster = self.shaper.rasterize(text, size, weight)?;
+                self.rasterisations += 1;
+                tracing::debug!(?role, size, "rasterised a text run");
+                self.cache.insert(
+                    key,
+                    CachedRun {
+                        text: text.to_owned(),
+                        raster,
+                        texture: None,
+                        pending: None,
+                    },
+                );
+            }
+            return Some(key);
+        }
         if let Some(run) = self.cache.get_mut(&key) {
             if run.text == text {
                 // A newer requested value was superseded before it uploaded.
@@ -592,6 +936,26 @@ impl Card {
     }
 }
 
+fn clean_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+fn push_unique(values: &mut Vec<u64>, value: u64) {
+    if !values.contains(&value) {
+        values.push(value);
+    }
+}
+
+fn push_unique_key(values: &mut Vec<CacheKey>, value: CacheKey) {
+    if !values.contains(&value) {
+        values.push(value);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +973,7 @@ mod tests {
         next: u32,
         uploads: usize,
         deleted: Vec<glow::Texture>,
+        fail: bool,
     }
 
     impl TextBackend for FakeTextures {
@@ -618,6 +983,9 @@ mod tests {
             _height: u32,
             _data: &[u8],
         ) -> Result<glow::Texture, crate::gl::GlError> {
+            if self.fail {
+                return Err(crate::gl::GlError::Gl("injected upload failure".into()));
+            }
             self.next += 1;
             self.uploads += 1;
             Ok(texture(self.next))
@@ -812,6 +1180,107 @@ mod tests {
             previous = text;
         }
         assert_eq!(card.pending_delete.len(), 4);
+    }
+
+    #[test]
+    fn a_new_title_is_prewarmed_without_retiring_the_visible_one() {
+        let mut card = Card::new();
+        let mut backend = FakeTextures::default();
+        let size = (1280, 720);
+
+        card.request_title(Some("/v/First_clip.mp4"));
+        card.prepare_title(&mut backend, size, 1.0);
+        assert!(card.swap_title(), "the initial title becomes current");
+        let mut scene = Scene::default();
+        card.add_title(&mut scene, &mut backend, size, 1.0, 1.0);
+        let first_title = scene.titles.last().expect("title drawn").texture;
+
+        card.request_title(Some("/v/Second_clip.mp4"));
+        backend.fail = true;
+        card.prepare_title(&mut backend, size, 1.0);
+        assert!(!card.swap_title(), "a failed replacement never swaps");
+        let mut scene = Scene::default();
+        card.add_title(&mut scene, &mut backend, size, 1.0, 1.0);
+        assert_eq!(
+            scene.titles.last().expect("old title still drawn").texture,
+            first_title
+        );
+
+        backend.fail = false;
+        card.prepare_title(&mut backend, size, 1.0);
+        assert!(card.swap_title(), "the uploaded replacement swaps");
+        assert_eq!(card.pending_delete, vec![first_title]);
+        let mut scene = Scene::default();
+        card.add_title(&mut scene, &mut backend, size, 1.0, 1.0);
+        assert_ne!(
+            scene.titles.last().expect("new title drawn").texture,
+            first_title
+        );
+    }
+
+    #[test]
+    fn the_title_never_touches_card_scene_elements() {
+        let mut card = Card::new();
+        let mut backend = FakeTextures::default();
+        card.request_title(Some("/v/A_quiet_morning.mp4"));
+        card.prepare_title(&mut backend, (1280, 720), 1.0);
+        assert!(card.swap_title());
+
+        let mut scene = Scene::default();
+        card.add_title(&mut scene, &mut backend, (1280, 720), 1.0, 1.0);
+        assert!(scene.shadow.is_none());
+        assert!(scene.glass.is_none());
+        assert!(scene.shapes.is_empty());
+        assert!(scene.texts.is_empty());
+        assert!(!scene.titles.is_empty());
+    }
+
+    #[test]
+    fn a_title_waits_for_every_output_before_swapping() {
+        let mut card = Card::new();
+        let mut backend = FakeTextures::default();
+        card.request_title(Some("/v/Clip.mp4"));
+
+        card.prepare_title(&mut backend, (1280, 720), 1.0);
+        backend.fail = true;
+        card.prepare_title(&mut backend, (1600, 900), 1.25);
+        assert!(!card.swap_title(), "one output still has no title texture");
+
+        backend.fail = false;
+        card.prepare_title(&mut backend, (1600, 900), 1.25);
+        assert!(card.swap_title());
+    }
+
+    #[test]
+    fn an_untitled_video_clears_the_previous_title_at_the_swap() {
+        let mut card = Card::new();
+        let mut backend = FakeTextures::default();
+        card.request_title(Some("/v/First_clip.mp4"));
+        card.prepare_title(&mut backend, (1280, 720), 1.0);
+        assert!(card.swap_title());
+        let mut scene = Scene::default();
+        card.add_title(&mut scene, &mut backend, (1280, 720), 1.0, 1.0);
+        assert!(!scene.titles.is_empty());
+
+        card.request_title(Some("/v/.hidden.mp4"));
+        assert!(card.swap_title(), "no replacement needs no upload");
+        let mut scene = Scene::default();
+        card.add_title(&mut scene, &mut backend, (1280, 720), 1.0, 1.0);
+        assert!(scene.titles.is_empty());
+    }
+
+    #[test]
+    fn hide_title_draws_nothing() {
+        let mut card = Card::new();
+        let mut backend = FakeTextures::default();
+        card.request_title(Some("/v/Clip.mp4"));
+        card.prepare_title(&mut backend, (1280, 720), 1.0);
+        assert!(card.swap_title());
+        card.set_show_title(false);
+
+        let mut scene = Scene::default();
+        card.add_title(&mut scene, &mut backend, (1280, 720), 1.0, 1.0);
+        assert!(scene.titles.is_empty());
     }
 
     #[test]

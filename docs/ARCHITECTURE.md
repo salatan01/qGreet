@@ -116,6 +116,15 @@ Budget: the whole glass pass under 1 ms GPU on an integrated GPU (measure in M6)
 draw per text run. Font: system sans via fontconfig, with a bundled fallback font so text
 never fails to render. Clock re-rasterises only when the minute changes.
 
+**Video title**: an optional, separate text layer (not part of the card transform) in the
+bottom-left corner at the same output margin as the card. It shows the cleaned video
+basename (`_` -> space, last extension removed), ellipsized to 40 % of the output width
+with a Unicode ellipsis, drawn at native physical pixels with a soft text-shaped shadow.
+It fades in after the card entrance, follows the card's drag/unlock opacity, and fades
+out/in through the video dip; the replacement texture is uploaded before the dip midpoint
+and the old title stays visible if that upload fails. `showTitle: false` removes the
+layer, leaving the video and card pixels unchanged.
+
 **Output roles**: Wayland has no "primary" output. Define primary = the first output the
 compositor advertises (stable for a session). `monitors: "primary"` and "audio on the
 primary" both use it. **[call]**

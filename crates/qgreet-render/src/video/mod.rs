@@ -305,6 +305,16 @@ impl Video {
         self.serial
     }
 
+    /// The file the title should describe, or `None` after a playback failure
+    /// (the gradient is showing, so there is no video to name).
+    pub(crate) fn title_source(&self) -> Option<&str> {
+        if self.failed {
+            None
+        } else {
+            self.current_path.as_deref()
+        }
+    }
+
     /// How many frames mpv has rendered since startup (monotonic).
     pub(crate) fn frame_count(&self) -> u64 {
         self.frame_count

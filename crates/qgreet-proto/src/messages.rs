@@ -62,11 +62,17 @@ pub struct UiConfig {
     pub time_format: String,
     pub date_format: String,
     pub blur: bool,
+    #[serde(default = "default_show_title")]
+    pub show_title: bool,
     pub unlock_threshold: f64,
     pub monitors: Monitors,
     pub hwdec: String,
     pub dip_ms: u32,
     pub audio: bool,
+}
+
+fn default_show_title() -> bool {
+    true
 }
 
 /// `"all"`, `"primary"`, or a list of output names.
@@ -191,6 +197,7 @@ mod tests {
             time_format: "%H:%M".into(),
             date_format: "%A, %-d %B".into(),
             blur: true,
+            show_title: true,
             unlock_threshold: 0.2,
             monitors: Monitors::All,
             hwdec: "auto-safe".into(),
@@ -202,8 +209,26 @@ mod tests {
         assert_eq!(v["type"], "config");
         assert_eq!(v["ui"]["monitors"], "all");
         assert_eq!(v["ui"]["dipMs"], 350);
+        assert_eq!(v["ui"]["showTitle"], true);
         let back: SupervisorMsg = serde_json::from_value(v).expect("deserialize");
         assert_eq!(back, m);
+    }
+
+    #[test]
+    fn an_old_ui_payload_without_show_title_defaults_it_on() {
+        let ui: UiConfig = serde_json::from_value(json!({
+            "userName": null,
+            "timeFormat": "%H:%M",
+            "dateFormat": "%A, %-d %B",
+            "blur": true,
+            "unlockThreshold": 0.2,
+            "monitors": "all",
+            "hwdec": "auto-safe",
+            "dipMs": 350,
+            "audio": true
+        }))
+        .expect("old config payload deserializes");
+        assert!(ui.show_title);
     }
 
     #[test]

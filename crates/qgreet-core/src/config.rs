@@ -83,6 +83,7 @@ pub struct Config {
     pub poster: bool,
     pub poster_cache_mb: u32,
     pub blur: bool,
+    pub show_title: bool,
     pub unlock_threshold: f64,
     pub max_lifetime_sec: u32,
     pub log_level: String,
@@ -111,6 +112,7 @@ impl Config {
             poster: true,
             poster_cache_mb: 64,
             blur: true,
+            show_title: true,
             unlock_threshold: 0.2,
             max_lifetime_sec: 0,
             log_level: "info".to_owned(),
@@ -132,6 +134,7 @@ impl Config {
             time_format: self.time_format.clone(),
             date_format: self.date_format.clone(),
             blur: self.blur,
+            show_title: self.show_title,
             unlock_threshold: self.unlock_threshold,
             monitors: self.monitors.clone(),
             hwdec: self.hwdec.clone(),
@@ -211,6 +214,9 @@ impl Config {
         }
         if object.contains_key("blur") {
             self.blur = parse_bool(object.get("blur"), defaults.blur);
+        }
+        if object.contains_key("showTitle") {
+            self.show_title = parse_bool(object.get("showTitle"), defaults.show_title);
         }
         if object.contains_key("unlockThreshold") {
             self.unlock_threshold =
@@ -507,6 +513,7 @@ fn log_unknown_keys(object: &Map<String, Value>) {
         "poster",
         "posterCacheMb",
         "blur",
+        "showTitle",
         "unlockThreshold",
         "maxLifetimeSec",
         "logLevel",
@@ -562,6 +569,7 @@ mod tests {
         assert!(config.poster);
         assert_eq!(config.poster_cache_mb, 64);
         assert!(config.blur);
+        assert!(config.show_title);
         assert_eq!(config.unlock_threshold, 0.2);
         assert_eq!(config.max_lifetime_sec, 0);
         assert_eq!(config.log_level, "info");
@@ -572,6 +580,7 @@ mod tests {
         assert_eq!(ui.time_format, "%H:%M");
         assert_eq!(ui.date_format, "%A, %-d %B");
         assert!(ui.blur && ui.audio);
+        assert!(ui.show_title);
         assert_eq!(ui.unlock_threshold, 0.2);
         assert_eq!(ui.monitors, Monitors::All);
         assert_eq!(ui.hwdec, "auto-safe");
@@ -641,6 +650,7 @@ mod tests {
                 "poster": "yes",
                 "posterCacheMb": 7,
                 "blur": "off",
+                "showTitle": "yes",
                 "unlockThreshold": 0.9,
                 "maxLifetimeSec": -1,
                 "logLevel": "verbose"
@@ -661,6 +671,7 @@ mod tests {
         assert_eq!(config.dip_ms, 350);
         assert_eq!(config.monitors, Monitors::All);
         assert!(config.poster && config.blur);
+        assert!(config.show_title);
         assert_eq!(config.poster_cache_mb, 64);
         assert_eq!(config.unlock_threshold, 0.2);
         assert_eq!(config.max_lifetime_sec, 0);
@@ -679,7 +690,8 @@ mod tests {
                 "unlockThreshold": 0.8,
                 "maxLifetimeSec": 4294967295_u64,
                 "monitors": ["DP-1", "HDMI-A-1"],
-                "userName": "Test User"
+                "userName": "Test User",
+                "showTitle": false
             }),
             &env(),
         );
@@ -695,6 +707,7 @@ mod tests {
             Monitors::Named(vec!["DP-1".into(), "HDMI-A-1".into()])
         );
         assert_eq!(config.user_name.as_deref(), Some("Test User"));
+        assert!(!config.show_title);
 
         let fixed = Config::from_value(
             &json!({"mode": "fixed", "fixedFile": "clip.mp4", "volume": null}),
@@ -759,6 +772,28 @@ mod tests {
         assert_eq!(config.playback, 4);
         assert!(config.recursive && config.blur);
         assert!(source.ends_with("dev/config.json"));
+    }
+
+    #[test]
+    fn show_title_hot_reloads_and_reaches_the_protocol_ui() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let override_path = dir.path().join("dev/config.json");
+        write_json(&override_path, r#"{"showTitle":false}"#);
+        let environment = Env {
+            home: PathBuf::from("/home/test-user"),
+            system_config: None,
+            user_config: None,
+            config_override: Some(override_path.clone()),
+        };
+
+        let (hidden, _) = load(&environment);
+        assert!(!hidden.show_title);
+        assert!(!hidden.ui_config().show_title);
+
+        write_json(&override_path, r#"{"showTitle":true}"#);
+        let (shown, _) = load(&environment);
+        assert!(shown.show_title);
+        assert!(shown.ui_config().show_title);
     }
 
     #[test]

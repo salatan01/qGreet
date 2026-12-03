@@ -26,7 +26,7 @@ Every message has `"type"`. Field names are camelCase. The Rust types live in `q
 
 | type | fields | effect |
 |---|---|---|
-| `config` | `ui: { userName, timeFormat, dateFormat, blur, unlockThreshold, monitors, hwdec, dipMs, audio }` | apply/replace UI settings (idempotent) |
+| `config` | `ui: { userName, timeFormat, dateFormat, blur, showTitle, unlockThreshold, monitors, hwdec, dipMs, audio }` | apply/replace UI settings (idempotent) |
 | `play` | `serial: u64`, `path: String`, `loops: u32` (0 = forever), `next: Option<String>` | start this video (replace current); `next` is preloaded for gapless play |
 | `audio` | `enabled: bool` | gate: unmute with a 400 ms ramp / mute |
 | `quit` | - | exit 0 now (supervisor is shutting down) |
@@ -35,10 +35,10 @@ Every message has `"type"`. Field names are camelCase. The Rust types live in `q
 
 `qgreet-render [--ipc-fd N] [--windowed] [--poster PATH] [--cache-dir DIR] [--video PATH]... [--loops N]`.
 `--poster` and `--cache-dir` are set by the supervisor (architecture 5b); `--video`/`--loops`
-are for standalone mode only. `--no-ui` and `--no-blur` are dev/evidence flags, standalone
-only: they draw the video with no card (a no-UI baseline for pixel tests) and force
-`blur:false`; with `--ipc-fd` they are logged and ignored, because the supervisor's
-`config` owns the real values.
+are for standalone mode only. `--no-ui`, `--no-blur` and `--no-title` are dev/evidence flags,
+standalone only: they draw the video with no card (a no-UI baseline for pixel tests), force
+`blur:false`, and hide the video title; with `--ipc-fd` they are logged and ignored, because
+the supervisor's `config` owns the real values.
 
 ## Rules
 
@@ -64,7 +64,7 @@ only: they draw the video with no card (a no-UI baseline for pixel tests) and fo
 
 ```
 R: {"type":"hello","protocol":1,"pid":4242,"outputs":["DP-1","HDMI-A-1"]}
-S: {"type":"config","ui":{"userName":"nightkat","timeFormat":"%H:%M","dateFormat":"%A, %-d %B","blur":true,"unlockThreshold":0.2,"monitors":"all","hwdec":"auto-safe","dipMs":350,"audio":true}}
+S: {"type":"config","ui":{"userName":"nightkat","timeFormat":"%H:%M","dateFormat":"%A, %-d %B","blur":true,"showTitle":true,"unlockThreshold":0.2,"monitors":"all","hwdec":"auto-safe","dipMs":350,"audio":true}}
 R: {"type":"firstFrame"}
 S: {"type":"play","serial":1,"path":"/home/u/qSets/qGreet/a.mp4","loops":2,"next":"/home/u/qSets/qGreet/c.mp4"}
 R: {"type":"started","serial":1}

@@ -309,3 +309,23 @@ just dev-real 2>&1 | tee /tmp/dev-real.log     # ~/qSets/qGreet, audio off, volu
    soft, grab a screenshot (`niri msg action screenshot-screen`) and say which part; a
    fallback (no fractional protocol) would log `preferred fractional scale` as absent and
    the pane as `fractional=false`.
+
+## Video title (pre-M6)
+
+1. **Title/no-title pixel identity** (`[S]`, headless). `just title-visual` builds the
+   renderer and runs `tests/title-visual.sh` at scale 1 and 1.25. It renders the same
+   lossless still with and without `--no-title` and requires every pixel outside the title
+   bounds and the card to be bit-identical, while the title region must change. The stable
+   screenshots are `docs/screens/title-1x.png`, `title-1x-no-title.png`,
+   `title-1.25.png` and `title-1.25-no-title.png`; the last run passed both scales with
+   maximum difference 0 outside the title+card and a non-zero title region difference.
+
+2. **Owner look at the real panel** (`[U]`; windowed, safe). On the real eDP-1 panel
+   (`scale 1.25`), run `just dev-real` with at least one video whose filename is long enough
+   to need the 40 % cut. Confirm the title sits at the bottom-left, stays legible over both
+   dark and bright video, gets a single `…` rather than a clipped glyph, and fades
+   out/in through a video change instead of popping. Then edit `dev/config.real.json` to
+   `"showTitle": false`; the title must disappear within the config debounce and the video
+   and card must otherwise stay exactly as they were. Set it back to `true` and confirm it
+   returns without an extra entrance. Stop the window when done. These are the owner's eyes
+   on the final look; the agent has only the headless captures above.

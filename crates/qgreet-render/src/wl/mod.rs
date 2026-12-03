@@ -334,6 +334,7 @@ impl Dispatch2<WpFractionalScaleV1, State> for FractionalScaleData {
                 if changed {
                     pane.frame_ready = true;
                     state.prewarm_card();
+                    state.prepare_titles();
                 }
             }
         }
@@ -380,6 +381,9 @@ pub(crate) struct State {
     /// When the current video change started; drives the 350 ms dip.
     dip: Option<Instant>,
     dip_ms: Duration,
+    /// When the old title may be replaced at the dip midpoint. `None` once the
+    /// swap has happened (or when there is no replacement to show).
+    title_swap: Option<Instant>,
     /// Which outputs get a pane (`docs/CONFIG.md`). Starts as all and is
     /// replaced the first time the supervisor's config arrives.
     monitors: Monitors,
@@ -629,6 +633,7 @@ impl Client {
             poster_started: None,
             dip: None,
             dip_ms: Duration::from_millis(350),
+            title_swap: None,
             monitors: Monitors::All,
             reconcile: false,
             started_once: false,
@@ -654,22 +659,24 @@ impl Client {
         if args.ipc_fd.is_none() {
             state.dev_no_ui = args.no_ui;
             state.card.blur &= !args.no_blur;
+            state.card.set_show_title(!args.no_title);
             // Standalone is the dev/test path: deterministic frames are worth
             // more there than mpv's dither, which the tests would measure as
             // noise. The supervisor-driven greeter keeps the default.
             if let Some(video) = state.video.as_ref() {
                 video.disable_dither();
             }
-            if args.no_ui || args.no_blur {
+            if args.no_ui || args.no_blur || args.no_title {
                 tracing::info!(
                     no_ui = args.no_ui,
                     no_blur = args.no_blur,
+                    no_title = args.no_title,
                     "dev visual flags active"
                 );
             }
-        } else if args.no_ui || args.no_blur {
+        } else if args.no_ui || args.no_blur || args.no_title {
             tracing::warn!(
-                "--no-ui/--no-blur are standalone dev flags; ignoring them with --ipc-fd"
+                "--no-ui/--no-blur/--no-title are standalone dev flags; ignoring them with --ipc-fd"
             );
         }
 
@@ -968,6 +975,7 @@ impl State {
                     tracing::info!(
                         user_name = ?ui.user_name,
                         blur = ui.blur,
+                        show_title = ui.show_title,
                         audio = ui.audio,
                         hwdec = %ui.hwdec,
                         dip_ms = ui.dip_ms,
@@ -977,6 +985,22 @@ impl State {
                     self.monitors = ui.monitors.clone();
                     self.unlock_threshold = ui.unlock_threshold;
                     self.card.set_config(&ui);
+                    if ui.show_title && self.title_swap.is_none() {
+                        if let Some(path) = self
+                            .video
+                            .as_ref()
+                            .and_then(Video::title_source)
+                            .map(str::to_owned)
+                        {
+                            self.card.request_title(Some(&path));
+                            self.prepare_titles();
+                            if self.card.swap_title() {
+                                self.title_swap = None;
+                            }
+                        }
+                    } else if !ui.show_title {
+                        self.title_swap = None;
+                    }
                     self.prewarm_card();
                     self.apply_monitors();
                     if let Some(video) = self.video.as_mut() {
@@ -1045,6 +1069,7 @@ impl State {
                 if let Some(message) = message {
                     self.on_video_msg(message, now, &mut false);
                 }
+                self.update_title(path, replacement, now);
             }
             Err(error) => {
                 tracing::error!(%error, serial, %path, "cannot start the video");
@@ -1054,6 +1079,65 @@ impl State {
                     reason: error.to_string(),
                 });
             }
+        }
+    }
+
+    /// Point the title layer at the video that just started. A replacement is
+    /// prewarmed now and swapped at the dip midpoint, when the old title has
+    /// faded out; the first video (no dip) swaps immediately.
+    fn update_title(&mut self, path: &str, replacement: bool, now: Instant) {
+        self.card.request_title(Some(path));
+        if !self.card.show_title() {
+            self.title_swap = None;
+            return;
+        }
+        self.prepare_titles();
+        if replacement && !self.dip_ms.is_zero() {
+            self.title_swap = Some(now + self.dip_ms / 2);
+        } else if self.card.swap_title() {
+            self.title_swap = None;
+        } else {
+            // Keep trying on the tick without delaying the card.
+            self.title_swap = Some(now);
+        }
+    }
+
+    /// Swap a prewarmed title once the dip has faded the old one out. Returns
+    /// true when the visible title changed this call.
+    fn maybe_swap_title(&mut self, now: Instant) -> bool {
+        let Some(deadline) = self.title_swap else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+        if !self.card.show_title() {
+            self.title_swap = None;
+            return false;
+        }
+        self.prepare_titles();
+        if self.card.swap_title() {
+            self.title_swap = None;
+            true
+        } else {
+            self.title_swap = Some(now);
+            false
+        }
+    }
+
+    /// Upload the current and pending title for every output, so the swap at
+    /// the dip midpoint cannot stall the frame callback.
+    fn prepare_titles(&mut self) {
+        let targets: Vec<((u32, u32), f32)> = self
+            .panes
+            .iter()
+            .map(|pane| pane.scale_mode().buffer(pane.size.0, pane.size.1))
+            .collect();
+        let Some(gl) = self.gl.as_mut() else {
+            return;
+        };
+        for (physical, scale) in targets {
+            self.card.prepare_title(gl, physical, scale);
         }
     }
 
@@ -1143,9 +1227,13 @@ impl State {
             (drew_frame, video_redraw) = self.service_video(now);
         }
 
-        let mut redraw = self.animation.is_animating() || video_redraw;
+        let title_changed = self.maybe_swap_title(now);
+        let mut redraw = self.animation.is_animating()
+            || video_redraw
+            || title_changed
+            || self.title_swap.is_some();
         let mut reasons = Reasons::default();
-        if self.animation.is_animating() {
+        if self.animation.is_animating() || title_changed {
             reasons |= Reasons::ANIMATION;
         }
         if drew_frame {
@@ -1575,16 +1663,30 @@ impl State {
         // Fully transparent (before the entrance, after the unlock) or a dev
         // `--no-ui` run: draw the video alone, exactly as if there were no UI.
         let hidden = self.dev_no_ui || self.animation.is_hidden(animation_now);
+        let visual = self.animation.visual(animation_now);
         let mut scene = Scene::default();
         if !hidden && let Some(gl) = self.gl.as_mut() {
             scene = self.card.scene(
                 gl,
                 physical,
                 render_scale,
-                self.animation.visual(animation_now),
+                visual,
                 chrono::Local::now(),
                 animation_now,
             );
+            let has_video = self
+                .video
+                .as_ref()
+                .is_some_and(|video| video.title_source().is_some());
+            let opacity = crate::ui::title::title_opacity(
+                visual,
+                self.animation.entrance_progress(animation_now),
+                frame.dip_alpha,
+                has_video,
+                self.card.show_title(),
+            );
+            self.card
+                .add_title(&mut scene, gl, physical, render_scale, opacity);
         }
         let scene = if hidden { None } else { Some(&scene) };
         if self.card.take_clock_rasterised() {
@@ -1899,6 +2001,7 @@ impl CompositorHandler for State {
         self.animation.update(animation_now);
         if !self.animation.is_hidden(animation_now) {
             let now = Instant::now();
+            self.maybe_swap_title(now);
             let mut reasons = Reasons::ANIMATION;
             if std::mem::take(&mut self.pending_input) {
                 reasons |= Reasons::INPUT;

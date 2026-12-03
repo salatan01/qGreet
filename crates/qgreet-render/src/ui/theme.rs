@@ -17,6 +17,10 @@ const CARD_WIDTH_MAX: f32 = 460.0;
 const CARD_ASPECT: f32 = 0.72;
 /// Margin from the right and bottom edges = 0.03 x output height.
 const MARGIN_FRACTION: f32 = 0.03;
+/// Video title size = 0.017 x output height (logical px).
+const TITLE_SIZE_FRACTION: f32 = 0.017;
+/// The title never occupies more than 0.40 x output width (logical px).
+const TITLE_MAX_WIDTH_FRACTION: f32 = 0.40;
 
 // Inner sizes are fractions of the card width so the card scales as one piece.
 const RADIUS: f32 = 0.055;
@@ -73,6 +77,17 @@ pub const TOP_HIGHLIGHT: Rgba = Rgba::new(1.0, 1.0, 1.0, 0.26);
 pub const SHADOW_COLOR: Rgba = Rgba::new(0.0, 0.0, 0.0, 0.38);
 pub const AVATAR_FILL: Rgba = Rgba::new(1.0, 1.0, 1.0, 0.13);
 pub const AVATAR_RING: Rgba = Rgba::new(1.0, 1.0, 1.0, 0.30);
+
+/// The title sits directly on the video: a quiet white with a soft, text-shaped
+/// shadow. The shadow is made from a few offset copies of the same coverage
+/// texture, so it never darkens a rectangle behind the title.
+pub const TITLE_COLOR: Rgba = Rgba::new(1.0, 1.0, 1.0, 0.75);
+pub const TITLE_SHADOW_COLOR: Rgba = Rgba::new(0.0, 0.0, 0.0, 0.24);
+/// Logical-pixel offsets for the shadow copies (down is negative y).
+pub const TITLE_SHADOW_OFFSETS: [(f32, f32); 3] = [(-1.0, -1.0), (0.0, -1.6), (1.0, -1.0)];
+/// The title fades in over this fraction of the entrance duration after the
+/// card's entrance ends.
+pub const TITLE_FADE_FRACTION: f32 = 0.45;
 
 /// Linear white veil over the top of the card, fading to nothing by 30 %.
 pub const VEIL_ALPHA: f32 = 0.10;
@@ -143,6 +158,8 @@ pub struct Layout {
     pub radius: f32,
     pub padding: f32,
     pub shadow: f32,
+    /// Output margin, shared by the card (right/bottom) and the title (left/bottom).
+    pub margin: f32,
     pub welcome_size: f32,
     pub clock_size: f32,
     pub date_size: f32,
@@ -150,6 +167,8 @@ pub struct Layout {
     pub username_size: f32,
     pub hint_size: f32,
     pub chevron_size: f32,
+    pub title_size: f32,
+    pub title_max_width: f32,
 }
 
 impl Layout {
@@ -173,6 +192,7 @@ impl Layout {
             radius: RADIUS * width,
             padding: PADDING * width,
             shadow: SHADOW * width,
+            margin,
             welcome_size: WELCOME_SIZE * width,
             clock_size: CLOCK_SIZE * width,
             date_size: DATE_SIZE * width,
@@ -180,6 +200,8 @@ impl Layout {
             username_size: USERNAME_SIZE * width,
             hint_size: HINT_SIZE * width,
             chevron_size: CHEVRON_SIZE * width,
+            title_size: TITLE_SIZE_FRACTION * output_height,
+            title_max_width: TITLE_MAX_WIDTH_FRACTION * output_width,
         }
     }
 
