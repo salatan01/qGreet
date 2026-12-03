@@ -206,6 +206,63 @@ Pass this box when the log contains `Using hardware decoding (vaapi)` and
 `LIBVA_DRIVERS_PATH=/run/opengl-driver/lib/dri` unless the owner already set it; do not
 force `LIBVA_DRIVER_NAME`.
 
+## UI pass - startup text prewarm and clock replacement (before M6)
+
+These are the owner's hardware/visual checks for the pre-M6 UI pass. The agent proved the
+same paths on headless llvmpipe; the frame-budget and sharpness clauses still need the real
+GPU/panel.
+
+1. **Startup text-upload hitch** (`[U]`; use the bounded overlay so the first frame is
+   already mapped). Capture a debug log:
+
+   ```
+   RUST_LOG=info,qgreet_render=debug just dev-overlay 2>&1 | tee /tmp/qgreet-startup.log
+   ```
+
+   After it exits, confirm the text was prepared before the first frame and nothing was
+   rasterised afterwards:
+
+   ```
+   grep -nE 'card text prewarmed|first frame presented|rasterised a text run' \
+     /tmp/qgreet-startup.log
+   ```
+
+   Expect `card text prewarmed` before `first frame presented`, and no `rasterised a text
+   run` line after it. Then list any present interval over 33 ms after the first frame:
+
+   ```
+   awk '
+   /first frame presented/ { seen=1; next }
+   seen && /frame frame_ms=/ {
+     v=$0; sub(/.*frame_ms=/, "", v); sub(/ serial=.*/, "", v);
+     if (v+0 > 33) print "OVER 33ms:", $0
+   }' /tmp/qgreet-startup.log
+   ```
+
+   A clean hardware run prints nothing. The first one or two intervals while the video
+   decoder starts may still exceed 33 ms on the host; record them rather than hiding them.
+   On the agent's llvmpipe run the prewarm line was at 55.621 s, the first frame at 55.738 s
+   (`first_frame_ms=598`), and no text raster followed; the remaining ~974 ms headless gap
+   is the pre-map first swap, not a text upload.
+
+2. **Clock updates and video dip** (`[U]`; windowed, safe). Run the supervisor with a
+   temporary config that shows seconds, then watch the clock through several updates and at
+   least one video change:
+
+   ```
+   tmp=$(mktemp --suffix=.json)
+   jq '.timeFormat="%H:%M:%S"' dev/config.real.json > "$tmp"
+   QGREET_CONFIG="$tmp" QGREET_DRY_VOLUME=1 \
+     XDG_STATE_HOME="$PWD/.dev/state" XDG_CACHE_HOME="$PWD/.dev/cache" \
+     just dev 2>&1 | tee /tmp/qgreet-clock.log
+   ```
+
+   Expect every second to change without the clock disappearing, flickering, or showing a
+   stale value; a failed upload must leave the previous second visible. Through a video
+   change, the card fades out and back over the configured 350 ms dip while the clock stays
+   legible. The dev log should show `rasterised a text run role=Clock` once per second and
+   no `cannot upload a text run` warnings. Stop the window when done and remove `$tmp`.
+
 ## UI pass - fluid pacing and 1.25 sharpness (before M6)
 
 Owner asked for two things on the real panel (eDP-1, niri `scale 1.25`, 1920x1080 @60):

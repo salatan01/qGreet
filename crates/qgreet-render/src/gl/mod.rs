@@ -2112,6 +2112,26 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_only_redraw_reuses_the_blur_until_a_video_frame_changes() {
+        let key = BlurKey {
+            video_frame: 7,
+            region: [10, 20, 300, 200],
+            output: [930, 970],
+        };
+        // The clock text changed, but the video frame and card/output geometry
+        // did not: the frame key is unchanged, so the chain is reused.
+        assert!(blur_reusable(Some(key), key));
+        // A new decoded frame invalidates it even if no text changed.
+        assert!(!blur_reusable(
+            Some(key),
+            BlurKey {
+                video_frame: 8,
+                ..key
+            }
+        ));
+    }
+
+    #[test]
     fn the_identity_visual_leaves_the_scene_untouched() {
         let mut scene = Scene {
             shadow: Some(shape(0.0, 0.0)),

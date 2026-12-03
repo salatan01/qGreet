@@ -263,11 +263,12 @@ impl Video {
         render.set_update_callback(move || notify.notify());
 
         tracing::info!("mpv initialised");
+        tracing::debug!(width = 1280, height = 720, "video FBO prewarmed");
         Ok(Self {
             mpv,
             render,
             wakeup,
-            fbo: None,
+            fbo: Some(gl.create_video_fbo(1280, 720)?),
             dims_dirty: true,
             has_frame: false,
             serial: 0,

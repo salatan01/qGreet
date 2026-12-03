@@ -329,10 +329,12 @@ impl Dispatch2<WpFractionalScaleV1, State> for FractionalScaleData {
                     .find(|pane| pane.wl_surface() == &self.0)
             {
                 tracing::debug!(factor, "compositor preferred fractional scale");
+                let changed = (pane.scale - factor).abs() > 0.01;
                 pane.scale = factor;
-                // The next draw re-lays out and resizes the buffer; the card is
-                // visible, so the frame callback is already armed.
-                pane.frame_ready = true;
+                if changed {
+                    pane.frame_ready = true;
+                    state.prewarm_card();
+                }
             }
         }
     }
@@ -705,6 +707,11 @@ impl Client {
         } else {
             self.state.apply_monitors();
         }
+        // The pane now exists and holds the output's integer scale and size.
+        // Warm the configured text before the mapping roundtrip delivers its
+        // first configure, which draws immediately. A later config or preferred
+        // fractional scale event refreshes the cache.
+        self.state.prewarm_card();
 
         if let Err(error) = self.event_queue.roundtrip(&mut self.state) {
             tracing::warn!(%error, "Wayland roundtrip failed while mapping surfaces");
@@ -970,6 +977,7 @@ impl State {
                     self.monitors = ui.monitors.clone();
                     self.unlock_threshold = ui.unlock_threshold;
                     self.card.set_config(&ui);
+                    self.prewarm_card();
                     self.apply_monitors();
                     if let Some(video) = self.video.as_mut() {
                         video.set_hwdec(&ui.hwdec);
@@ -1498,6 +1506,26 @@ impl State {
     fn create_window(&mut self, qh: &QueueHandle<Self>) {
         let output = self.outputs.outputs().next();
         self.add_pane(qh, output);
+    }
+
+    /// Upload the card's initial text using the first output's physical scale
+    /// before any frame callback starts the entrance animation.
+    fn prewarm_card(&mut self) {
+        let Some(pane) = self.panes.first() else {
+            return;
+        };
+        let (physical, scale) = pane.scale_mode().buffer(pane.size.0, pane.size.1);
+        let Some(gl) = self.gl.as_mut() else {
+            return;
+        };
+        self.card
+            .prepare(gl, physical, scale, chrono::Local::now(), 0.0);
+        tracing::info!(
+            scale,
+            width = physical.0,
+            height = physical.1,
+            "card text prewarmed"
+        );
     }
 
     /// Create or resize the EGL surface for `surface`, draw one frame and
