@@ -6,5 +6,6 @@
   "audio": false,
   "unmuteOnStart": true,
   "userName": "dev",
+  "poster": false,
   "logLevel": "debug"
 }

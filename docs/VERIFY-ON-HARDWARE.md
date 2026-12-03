@@ -474,3 +474,46 @@ pre-picked `pending` video is primed with `--first-video` before the supervisor'
    the primed video. Then set `"poster": true` and confirm the poster is still captured
    from the **published** frame (the incoming one during a crossfade) and dissolves into
    the live video as before.
+
+5. **Seamless repeat** (`[U]`; `dev-real`, windowed and safe). A repeat is the bug the
+   headless `playback-check` replay cases guard, but only the owner's GPU can show it at
+   full rate. Set `"playback": 2` in `dev/config.real.json` (temporarily; revert after),
+   so every clip plays twice in a row, then run the real-library dev session and watch at
+   least three repeats and one clip-to-clip change:
+
+   ```
+   mkdir -p .dev
+   jq '.playback = 2' dev/config.real.json > .dev/config.repeat.json
+   QGREET_CONFIG="$PWD/.dev/config.repeat.json" QGREET_FRAME_STATS=1 QGREET_FRAME_TRACE=1 \
+     XDG_STATE_HOME="$PWD/.dev/state" XDG_CACHE_HOME="$PWD/.dev/cache" \
+     cargo run -q -p qgreetd -- --windowed 2>&1 | tee /tmp/qgreet-repeat.log
+   ```
+
+   For each repeat expect, in order:
+
+   ```
+   video boundary: crossfade at duration - overlap active=A incoming=B remaining_ms~200 plays_done=0 loops=2 repeat=true incoming_ms=0
+   crossfade started (200 ms, equal-power audio) incoming=B outgoing=A repeat=true outgoing_ms~<duration-200> incoming_ms=0
+   ```
+
+   `incoming_ms=0` and the rising `video_next_time_ms` in the frame traces prove the replay
+   starts on the file's first frame; `outgoing_ms` near the clip length minus 200 ms proves
+   the outgoing play was still moving when the blend began. There must be **no** frame with
+   `poster=true` or `video=false` after the first video frame, and no freeze longer than one
+   frame interval at the seam. `ended` is logged once per serial, not per play; a
+   `playback: 0` clip must repeat forever with no `video ended`. Report one repeat's full
+   log block and the frame traces across it.
+
+   **Audio** is only audible on the real greeter: `dev-real` keeps the volume untouched and
+   `audio: false` (and the dev shell is muted by `QGREET_DRY_VOLUME=1`). The windowed run
+   above proves the picture; for the seam sound, with `playback: 2` still set and
+   `"audio": true`, `"volume": null` in the installed `~/.config/qgreet/config.json`,
+   `systemctl --user restart qgreet` and listen across three repeats. It must not click,
+   restart or double; `audio gate applied (400 ms ramp)` appears once, not per repeat.
+
+   Also run the deterministic gate: `just playback-check` prints a per-boundary table
+   (`repeat=`, `outgoing_ms=`, `incoming_ms=`) and a per-blend gap table for the 640x360
+   single-clip, two-clip and `playback: 0` cases. The headless rig renders with llvmpipe
+   and can starve the renderer until the heartbeat watchdog fires (the same crash-loop
+   happens on the unmodified tree); the script retries an unhealthy run, so a green gate
+   here still needs the owner's eye on the real seam.

@@ -200,6 +200,8 @@ Acceptance:
       `vaapi`/`nvdec`/...), CPU use meets the section 7 target
 - [ ] [U] zero-copy interop works (no `Failed to create texture` warnings); if not, record
       the fallback used
+- [ ] [U] a repeat (`playback: 2`) is a seamless crossfade: no frozen last frame or poster
+      flash at the seam and no audio click/restart (steps in `docs/VERIFY-ON-HARDWARE.md`)
 
 ## M5 - Frosted-glass UI
 

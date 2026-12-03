@@ -101,7 +101,8 @@ OpenGL only, which is why wgpu/Vulkan are not used. **[call]**
 **Video**: a dedicated worker thread owns every `libmpv2` and video-GL call; the UI thread
 never touches mpv (section 5c). Each player uses `vo=libmpv`, `hwdec=<config, default
 auto-safe>`, `gpu-api=opengl`, `audio-display=no`, `terminal=no`, `input-default-bindings=no`,
-`input-vo-keyboard=no`, `osc=no`, `loop-file=<n-1 | inf>` per the play count, no cache and
+`input-vo-keyboard=no`, `osc=no`, `loop-file` left at its default (a repeat is the worker's own
+crossfade, not an mpv internal seek), no cache and
 the cheapest scaler, and passes `MPV_RENDER_PARAM_WL_DISPLAY` so VAAPI/EGL zero-copy interop
 works. mpv renders into a shared FBO texture; every output draws the published texture
 cover-fitted. The video fragment shader outputs `vec4(rgb, u_alpha)` and ignores the
@@ -215,15 +216,28 @@ worker marks it `primed`/`awaiting_serial`: it plays and publishes frames but wi
 the first video. A stale `pending` is only wasted preload work, never a wrong play; when
 the supervisor's `play` differs, it replaces the primed file.
 
-**Changes.** `play` carries the file after the requested one (`next`). The worker preloads it
-paused in the idle slot, steps one frame, and waits for it to be fenced. When the
-supervisor asks for that file, the worker adopts the preloaded slot (no reload). If the old
-video is still visible, the UI fades the new frame over the old one for 200 ms
-(`video::worker::CROSSFADE`), driven by the frame-callback clock; the old slot is retired
-after the fade and the following `next` is preloaded in its place. End-of-file hands over to
-the preloaded slot immediately and the following `play` adopts it (serial 0 -> serial N)
-without restarting the file. There is never a visible gradient frame between videos: the
+**Changes.** `play` carries the file after the requested one (`next`) and the play count
+(`loops`). The worker preloads the *next thing it will need* paused in the idle slot — the
+same file again while plays remain, otherwise `next` — steps one frame, and waits for it to
+be fenced. When the supervisor asks for that file, the worker adopts the preloaded slot (no
+reload). If the old video is still visible, the UI fades the new frame over the old one for
+200 ms (`video::worker::CROSSFADE`), driven by the frame-callback clock; the old slot is
+retired after the fade and the following item is preloaded in its place. End-of-file hands
+over to the preloaded slot immediately and the following `play` adopts it (serial 0 -> serial
+N) without restarting the file. There is never a visible gradient frame between videos: the
 old frame stays until the new frame is fenced. The first video still uses the entrance dip.
+
+**Repeats.** A repeat is the same kind of switch, never an mpv loop: `loop-file` is left at
+its default so the worker controls the boundary. Each fast player is not asked to seek; when
+a play nears its end the worker starts the preloaded replay at `duration - CROSSFADE` while
+the current play is still moving, so the blend never lands on a stopped frame. `duration` is
+read once and the position comes from the worker's own start clock (a paused preload must not
+be polled). Both players' audio gains follow an equal-power curve across the blend
+(`out^2 + in^2 == 1`), and the audio gate is applied once, never per repeat. `ended` is
+withheld until the *last* play of the serial so the supervisor advances exactly once; the
+loop count, `next` and serial are carried into each replay slot. If `duration` is still
+unknown the end-of-file path is the fallback: the old frame is held no longer than one
+200 ms blend. `playback: 0` (loop forever) repeats the same way and never sends `ended`.
 
 **Failure.** A broken file, decoder or render is an event, never a panic: while a slot is
 playing an `END_FILE` error reports `failed` for that serial; a failed preload is reported
