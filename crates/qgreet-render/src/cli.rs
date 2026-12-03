@@ -29,6 +29,10 @@ pub struct Args {
     /// Dev/evidence only: standalone `showTitle:false` for a no-title baseline.
     /// Ignored with `--ipc-fd`.
     pub no_title: bool,
+    /// Dev/evidence only: read the default framebuffer alpha after every frame
+    /// and log any non-opaque pixel. Works in IPC mode too (the supervisor
+    /// inherits `QGREET_ALPHA_CHECK=1`).
+    pub alpha_check: bool,
 }
 
 impl Args {
@@ -98,6 +102,10 @@ impl Args {
                 }
                 "--no-title" => {
                     args.no_title = true;
+                    index += 1;
+                }
+                "--alpha-check" => {
+                    args.alpha_check = true;
                     index += 1;
                 }
                 other => {
@@ -176,10 +184,12 @@ mod tests {
         assert!(!plain.no_ui);
         assert!(!plain.no_blur);
         assert!(!plain.no_title);
-        let dev = parse(&["--no-ui", "--no-blur", "--no-title"]);
+        assert!(!plain.alpha_check);
+        let dev = parse(&["--no-ui", "--no-blur", "--no-title", "--alpha-check"]);
         assert!(dev.no_ui);
         assert!(dev.no_blur);
         assert!(dev.no_title);
+        assert!(dev.alpha_check);
     }
 
     #[test]

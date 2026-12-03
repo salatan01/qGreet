@@ -8,7 +8,7 @@ use std::num::NonZeroU32;
 
 use crate::ui::theme;
 use glow::HasContext;
-use glutin::config::{Config, ConfigTemplateBuilder};
+use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
 use glutin::context::{ContextApi, ContextAttributesBuilder, NotCurrentContext, Version};
 use glutin::display::{Display, DisplayApiPreference, GlDisplay};
 use glutin::prelude::{GlSurface, NotCurrentGlContext, PossiblyCurrentGlContext};
@@ -82,6 +82,38 @@ fn drain_gl_errors(gl: &glow::Context, context: &'static str) {
     }
 }
 
+/// Pick an opaque window config: no alpha channel when the driver offers one,
+/// otherwise the old 8-bit-alpha config. Both paths are window-surface configs.
+fn find_opaque_config(display: &'static Display) -> Result<Config, GlError> {
+    // Dev/evidence only: force the fallback so the alpha regression run can
+    // prove the colour-mask discipline on drivers that offer an opaque config.
+    let force_alpha = std::env::var("QGREET_ALPHA_EGL8").as_deref() == Ok("1");
+    if !force_alpha {
+        let opaque = ConfigTemplateBuilder::new().with_alpha_size(0).build();
+        // SAFETY: `display` is the live EGL display leaked in `Gl::new`; the
+        // iterator borrows it only for this call.
+        let mut configs = unsafe { display.find_configs(opaque) }?;
+        if let Some(config) = configs.find(|config| config.alpha_size() == 0) {
+            return Ok(config);
+        }
+    }
+
+    let fallback = ConfigTemplateBuilder::new().with_alpha_size(8).build();
+    // SAFETY: as above.
+    let config = unsafe { display.find_configs(fallback) }?
+        .next()
+        .ok_or(GlError::NoConfig)?;
+    if force_alpha {
+        tracing::info!("forcing an 8-bit alpha EGL config for the alpha check");
+    } else {
+        tracing::warn!(
+            alpha_size = config.alpha_size(),
+            "no opaque EGL config; keeping the window opaque with colour masking"
+        );
+    }
+    Ok(config)
+}
+
 impl std::fmt::Debug for Gl {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -107,13 +139,17 @@ impl Gl {
         // lifetime that is actually true.
         let display: &'static Display = Box::leak(Box::new(display));
 
-        // SAFETY: the display is live; the template asks only for a config that
-        // can back a window surface with an 8-bit alpha channel.
-        let template = ConfigTemplateBuilder::new().with_alpha_size(8).build();
-        // SAFETY: as above; the returned iterator borrows the live display.
-        let config = unsafe { display.find_configs(template) }?
-            .next()
-            .ok_or(GlError::NoConfig)?;
+        // The greeter is an opaque window: prefer an EGL config with no alpha
+        // channel so the compositor can never show the desktop through an
+        // antialiased shadow or glass edge. Some drivers only offer alpha
+        // configs; fall back to one and keep the window opaque with a colour
+        // mask and an explicit opaque region.
+        let config = find_opaque_config(display)?;
+        tracing::info!(
+            alpha_size = config.alpha_size(),
+            color_buffer = ?config.color_buffer_type(),
+            "EGL config"
+        );
 
         // A context with no surface, used only as the share source. Creating it
         // first means every real context can share unconditionally.
@@ -176,6 +212,7 @@ impl Gl {
         wl_surface_ptr: *mut std::ffi::c_void,
         width: u32,
         height: u32,
+        alpha_check: bool,
     ) -> Result<SurfaceGl, GlError> {
         let handle = WaylandWindowHandle::new(
             std::ptr::NonNull::new(wl_surface_ptr)
@@ -256,6 +293,11 @@ impl Gl {
             blur_key: None,
             blur_counts: BlurCounts::default(),
             glass_failed: false,
+            alpha_check,
+            alpha_frames: 0,
+            alpha_failures: 0,
+            alpha_min: 255,
+            alpha_bad_logged: 0,
             error_countdown: 0,
             width,
             height,
@@ -827,7 +869,9 @@ uniform vec4 u_uv;
 uniform float u_alpha;
 void main() {
     vec4 color = texture(u_tex, v_uv * u_uv.xy + u_uv.zw);
-    frag_color = vec4(color.rgb, color.a * u_alpha);
+    // The video texture may carry its own alpha; the window is opaque and the
+    // only transparency is the fade uniform, so ignore the sampled alpha.
+    frag_color = vec4(color.rgb, u_alpha);
 }
 ";
 
@@ -1569,6 +1613,14 @@ pub(crate) struct SurfaceGl {
     /// A failed allocation is logged once and the tint fallback is used from
     /// then on: a blur problem must never take the greeter down.
     glass_failed: bool,
+    /// Dev/evidence only: read default-framebuffer alpha after each frame.
+    alpha_check: bool,
+    alpha_frames: u64,
+    alpha_failures: u64,
+    /// Lowest alpha seen since the last summary.
+    alpha_min: u8,
+    /// Cap per-frame warning spam; summaries keep counting after it.
+    alpha_bad_logged: u32,
     /// Countdown to the next `glGetError` drain after a frame.
     error_countdown: u32,
     width: NonZeroU32,
@@ -1655,6 +1707,10 @@ impl SurfaceGl {
                 .viewport(0, 0, self.width.get() as i32, self.height.get() as i32);
             self.gl.clear_color(0.0, 0.0, 0.0, 1.0);
             self.gl.clear(glow::COLOR_BUFFER_BIT);
+            // Keep the window's alpha at the cleared 1.0: an alpha channel
+            // config would otherwise write partial alpha from every shadow,
+            // border, dissolve and dip draw and let the desktop show through.
+            self.gl.color_mask(true, true, true, false);
             self.gl.enable(glow::BLEND);
             self.gl
                 .blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
@@ -1699,6 +1755,11 @@ impl SurfaceGl {
                 self.draw_texts(&scene.titles, viewport);
             }
 
+            self.check_alpha(scene);
+
+            // Leave the colour mask all-true; the next frame re-arms the
+            // window alpha mask right after its clear.
+            self.gl.color_mask(true, true, true, true);
             self.gl.bind_vertex_array(None);
             self.gl.disable(glow::BLEND);
         }
@@ -1708,6 +1769,119 @@ impl SurfaceGl {
         if self.error_countdown == 0 {
             self.error_countdown = GL_ERROR_CHECK_INTERVAL;
             drain_gl_errors(&self.gl, "draw");
+        }
+    }
+
+    /// Probe points for the alpha regression check: window corners, the shadow
+    /// ring, the card interior/edge and the video centre. All coordinates are
+    /// framebuffer pixels with GL's bottom-left origin.
+    fn alpha_probe_points(
+        width: u32,
+        height: u32,
+        scene: Option<&Scene>,
+    ) -> Vec<(&'static str, i32, i32)> {
+        let (w, h) = (width as i32, height as i32);
+        let mut points = vec![
+            ("corner-bl", 1, 1),
+            ("corner-br", w - 2, 1),
+            ("corner-tl", 1, h - 2),
+            ("corner-tr", w - 2, h - 2),
+            ("video-centre", w / 2, h / 2),
+        ];
+        let Some(scene) = scene else {
+            points.retain(|(_, x, y)| *x >= 0 && *y >= 0 && *x < w && *y < h);
+            return points;
+        };
+
+        if let Some(shadow) = &scene.shadow {
+            let centre = shadow.quad.center;
+            let half = shadow.quad.half;
+            let expand = (shadow.quad.quad[0] - half[0]).max(1.0);
+            // Halfway through the soft shadow, where the card edge would leak.
+            let ring_x = (centre[0] - half[0] - expand * 0.5).round() as i32;
+            let ring_y = (centre[1] - half[1] - expand * 0.5).round() as i32;
+            points.push(("shadow-left", ring_x, centre[1].round() as i32));
+            points.push(("shadow-bottom", centre[0].round() as i32, ring_y));
+            points.push((
+                "shadow-top",
+                centre[0].round() as i32,
+                (centre[1] + half[1] + expand * 0.5).round() as i32,
+            ));
+            points.push((
+                "shadow-right",
+                (centre[0] + half[0] + expand * 0.5).round() as i32,
+                centre[1].round() as i32,
+            ));
+        }
+
+        if let Some(glass) = &scene.glass {
+            let centre = glass.quad.center;
+            let half = glass.quad.half;
+            points.push((
+                "card-centre",
+                centre[0].round() as i32,
+                centre[1].round() as i32,
+            ));
+            points.push((
+                "card-edge-top",
+                centre[0].round() as i32,
+                (centre[1] + half[1] - 1.0).round() as i32,
+            ));
+            points.push((
+                "card-edge-left",
+                (centre[0] - half[0] + 1.0).round() as i32,
+                centre[1].round() as i32,
+            ));
+        }
+
+        points.retain(|(_, x, y)| *x >= 0 && *y >= 0 && *x < w && *y < h);
+        points
+    }
+
+    /// Dev/evidence only: verify the window framebuffer stayed opaque. A
+    /// compositor only sees the desktop through this surface when its alpha is
+    /// below 255, so every probe must be 255 in every state.
+    fn check_alpha(&mut self, scene: Option<&Scene>) {
+        if !self.alpha_check {
+            return;
+        }
+        let points = Self::alpha_probe_points(self.width.get(), self.height.get(), scene);
+        let mut min = 255u8;
+        for (label, x, y) in points {
+            let mut pixel = [0u8; 4];
+            // SAFETY: the default framebuffer is bound and this context is
+            // current; RGBA8 readback into one 4-byte pixel is in bounds.
+            unsafe {
+                self.gl.read_pixels(
+                    x,
+                    y,
+                    1,
+                    1,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut pixel)),
+                );
+            }
+            let alpha = pixel[3];
+            min = min.min(alpha);
+            if alpha != 255 {
+                self.alpha_failures = self.alpha_failures.saturating_add(1);
+                if self.alpha_bad_logged < 40 {
+                    self.alpha_bad_logged = self.alpha_bad_logged.saturating_add(1);
+                    tracing::warn!(point = label, x, y, alpha, "window alpha is not opaque");
+                }
+            }
+        }
+        self.alpha_min = self.alpha_min.min(min);
+        self.alpha_frames = self.alpha_frames.saturating_add(1);
+        if self.alpha_frames.is_multiple_of(60) {
+            tracing::info!(
+                frames = self.alpha_frames,
+                failures = self.alpha_failures,
+                min_alpha = self.alpha_min,
+                "alpha check summary"
+            );
+            self.alpha_min = 255;
         }
     }
 
@@ -1836,6 +2010,9 @@ impl SurfaceGl {
         // SAFETY: guaranteed by the caller. Every target was created complete.
         unsafe {
             self.gl.disable(glow::BLEND);
+            // The blur passes render into their own FBOs: their alpha must be
+            // written normally, unlike the opaque window framebuffer.
+            self.gl.color_mask(true, true, true, true);
 
             let Some(first) = targets.levels.first() else {
                 return false;
@@ -1923,6 +2100,13 @@ impl SurfaceGl {
 
             // Composite the blurred level 0 through the rounded-rect mask.
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            // Back on the window framebuffer: blending must be on (a reused
+            // blur skips the pass that used to re-enable it) and alpha must
+            // stay at the cleared value.
+            self.gl.enable(glow::BLEND);
+            self.gl
+                .blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            self.gl.color_mask(true, true, true, false);
             self.gl
                 .viewport(0, 0, self.width.get() as i32, self.height.get() as i32);
             self.gl.use_program(Some(self.glass_program));
@@ -2062,11 +2246,53 @@ fn poll_result(status: u32) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Api, BlurKey, GlassDraw, Quad, Scene, ShapeDraw, TextDraw, blur_reusable, fragment_source,
-        poll_result, rows_bottom_up, vertex_source,
+        Api, BlurKey, GlassDraw, Quad, Scene, ShapeDraw, SurfaceGl, TextDraw, blur_reusable,
+        fragment_source, poll_result, rows_bottom_up, vertex_source,
     };
     use crate::ui::animation::Visual;
     use crate::ui::theme;
+
+    #[test]
+    fn alpha_probes_cover_corners_shadow_and_card() {
+        let scene = Scene {
+            shadow: Some(ShapeDraw::fill(
+                Quad::shadow(100.0, 100.0, 50.0, 40.0, 10.0),
+                theme::SHADOW_COLOR,
+                4.0,
+            )),
+            glass: Some(GlassDraw {
+                quad: Quad::rect(100.0, 100.0, 50.0, 40.0),
+                radius: 4.0,
+                tint: theme::TINT,
+                border: 1.0,
+                border_color: theme::BORDER,
+                veil_alpha: 0.0,
+                veil_height: 0.0,
+            }),
+            ..Scene::default()
+        };
+
+        let points = SurfaceGl::alpha_probe_points(200, 200, Some(&scene));
+        let labels: Vec<_> = points.iter().map(|(label, _, _)| *label).collect();
+        for expected in [
+            "corner-bl",
+            "corner-tr",
+            "video-centre",
+            "shadow-left",
+            "shadow-right",
+            "shadow-top",
+            "shadow-bottom",
+            "card-centre",
+            "card-edge-top",
+        ] {
+            assert!(labels.contains(&expected), "missing probe {expected}");
+        }
+        assert!(
+            points
+                .iter()
+                .all(|(_, x, y)| *x >= 0 && *y >= 0 && *x < 200 && *y < 200)
+        );
+    }
 
     fn shape(x: f32, y: f32) -> ShapeDraw {
         let mut shape = ShapeDraw::fill(

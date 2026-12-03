@@ -33,12 +33,15 @@ Every message has `"type"`. Field names are camelCase. The Rust types live in `q
 
 ## Renderer command line
 
-`qgreet-render [--ipc-fd N] [--windowed] [--poster PATH] [--cache-dir DIR] [--video PATH]... [--loops N]`.
+`qgreet-render [--ipc-fd N] [--windowed] [--poster PATH] [--cache-dir DIR] [--video PATH]... [--loops N] [--alpha-check]`.
 `--poster` and `--cache-dir` are set by the supervisor (architecture 5b); `--video`/`--loops`
 are for standalone mode only. `--no-ui`, `--no-blur` and `--no-title` are dev/evidence flags,
 standalone only: they draw the video with no card (a no-UI baseline for pixel tests), force
 `blur:false`, and hide the video title; with `--ipc-fd` they are logged and ignored, because
-the supervisor's `config` owns the real values.
+the supervisor's `config` owns the real values. `--alpha-check` (or the inherited
+`QGREET_ALPHA_CHECK=1`) is a dev/evidence readback of the default framebuffer alpha after
+every frame and works in both modes; `QGREET_ALPHA_EGL8=1` forces the alpha-8 EGL fallback so
+the colour-mask path can be tested on drivers that offer an opaque config.
 
 ## Rules
 

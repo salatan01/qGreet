@@ -329,3 +329,72 @@ just dev-real 2>&1 | tee /tmp/dev-real.log     # ~/qSets/qGreet, audio off, volu
    and card must otherwise stay exactly as they were. Set it back to `true` and confirm it
    returns without an extra entrance. Stop the window when done. These are the owner's eyes
    on the final look; the agent has only the headless captures above.
+
+## Opaque window (pre-M6)
+
+The renderer now prefers an EGL config with no alpha channel, masks alpha writes on the
+window, sets an opaque region over the whole surface and ignores the video texture's alpha.
+The headless regression is `[S]` and automated; the two looks below are the owner's.
+
+1. **Headless regression** (`[S]`, already run by the agent). `just alpha-check` builds the
+   supervisor and renderer and runs `tests/alpha-check.sh` in the headless compositor. It
+   covers steady playback, the poster-to-video dissolve, a video-change dip, a `%H:%M:%S`
+   minute rollover and a forced alpha-8 EGL fallback. Success is the final line
+   `OK: opaque in steady state, poster dissolve, video-change dip, minute rollover and the
+   alpha-8 fallback`; no `window alpha is not opaque` and no `min_alpha=254` (or lower) may
+   appear. The composited evidence is `docs/screens/alpha-before-text-behind.png` /
+   `alpha-after-text-behind.png` and the `*-card-crop.png` pair: before the fix the white
+   text behind the card shows through the shadow and card edge; after it does not.
+
+2. **`dev-overlay` smoke** (`[U]`; the owner runs this, never the agent). This uses a
+   fixtures playlist with short clips so a change is guaranteed inside the 45 s lifetime,
+   still keeps the recipe's `maxLifetimeSec: 45` and outer 50 s kill, and adds the alpha
+   readback. Open a terminal with large white-on-black text and leave it visible where the
+   card sits (bottom-right). Then:
+
+   ```
+   mkdir -p .dev/cache
+   jq '. + {audio: false, volume: null, maxLifetimeSec: 45, mode: "sequential", playback: 1,
+            videoDirectory: ["'"$PWD"'/fixtures/videos"]}' \
+     dev/config.real.json > .dev/config.alpha-overlay.json
+   timeout --signal=TERM --kill-after=2s 50s env QGREET_DRY_VOLUME=1 \
+     QGREET_ALPHA_CHECK=1 QGREET_CONFIG="$PWD/.dev/config.alpha-overlay.json" \
+     XDG_STATE_HOME="$PWD/.dev/state" XDG_CACHE_HOME="$PWD/.dev/cache" \
+     cargo run -q -p qgreetd 2>&1 | tee /tmp/qgreet-overlay-alpha.log
+   grep -E 'EGL config|alpha check summary|window alpha is not opaque' \
+     /tmp/qgreet-overlay-alpha.log
+   ```
+
+   Check three moments:
+   - **First video start / poster dissolve:** at the first card entrance, the area around
+     the card (the soft shadow ring and the 1 px border) shows only the video, never glyphs
+     or bright bands from the terminal behind it.
+   - **Video change:** every `video started serial=N` in the log should be followed by a
+     clean 350 ms gradient dip. No terminal text may appear through the card or the shadow
+     during the dip or after the new video starts.
+   - **Area around the card:** with a bright terminal line directly behind the card, take a
+     screenshot (`niri msg action screenshot-screen`) and inspect the shadow. It must be a
+     smooth dark falloff over the video, not a text-shaped hole.
+   Expect `alpha_size=0` (or `alpha_size=8` plus the "no opaque EGL config" warning on a
+   driver without an opaque config) and only `failures=0 min_alpha=255` summaries. If the
+   overlay ever grabs the screen, press Ctrl+Alt+F2 and run `just panic`.
+
+3. **`dev-real` look** (`[U]`; windowed, safe, uses the real qSets library):
+
+   ```
+   QGREET_ALPHA_CHECK=1 just dev-real 2>&1 | tee /tmp/qgreet-dev-real-alpha.log
+   ```
+
+   Position a white-on-black terminal so its text is behind the dev window's card and
+   shadow. Then confirm:
+   - **First video start:** after the poster, the first live frame does not flash the
+     desktop/terminal through the card or shadow; the card appears solid.
+   - **Video change:** trigger a change (short clip or the next `video started` in the log)
+     and watch the dip and the new first frame. The shadow ring and the card edge stay solid
+     over both bright and dark video; no terminal glyphs appear.
+   - **Area around the card:** the 1 px border and the shadow are continuous at the rounded
+     corners and on all four sides, with no washed-out band where the desktop shows through.
+   Stop the window when done. The log line to report is the last
+   `alpha check summary frames=... failures=0 min_alpha=255`; any
+   `window alpha is not opaque` line is a failure and should be pasted with the surrounding
+   `frame` lines.

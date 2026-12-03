@@ -40,6 +40,11 @@ shot-ci name="t4": fixtures
 title-visual: fixtures
     cargo build -q -p qgreet-render
     tests/title-visual.sh --screens docs/screens
+# opaque-window alpha readback over steady state, poster dissolve, video-change
+# dip, minute rollover and the alpha-8 EGL fallback (headless compositor)
+alpha-check: fixtures
+    cargo build -q -p qgreetd -p qgreet-render
+    tests/alpha-check.sh
 # run the whole thing (supervisor + renderer) windowed on the CURRENT desktop, volume untouched
 dev: fixtures
     cargo run -q -p qgreetd -- --windowed

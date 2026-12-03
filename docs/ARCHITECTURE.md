@@ -79,6 +79,12 @@ only when something changed (new video frame, running animation, new text), driv
 **Windows**: one `zwlr_layer_surface_v1` per selected monitor, layer `overlay`, anchored to
 all edges, exclusive zone -1, keyboard interactivity `exclusive`, namespace `qgreet`.
 `--windowed` (dev) creates a normal `xdg_toplevel` instead and never grabs the keyboard.
+Every surface is opaque: on each configure (and when the scale changes) the renderer sets a
+`wl_surface.set_opaque_region` covering the whole logical surface, so the compositor never
+blends the desktop through the soft shadow or a glass edge. The EGL config is chosen with
+`alpha_size == 0` when the driver offers one; if only an alpha config exists, the window
+framebuffer keeps alpha at the cleared 1.0 with a colour mask while blur/poster FBOs render
+with normal alpha writes.
 
 **Scaling**: the card and its frost targets are rasterised in physical pixels. When the
 compositor offers `wp_fractional_scale_v1` and `wp_viewporter`, each surface takes the
@@ -96,7 +102,9 @@ OpenGL only, which is why wgpu/Vulkan are not used. **[call]**
 auto-safe>`, `gpu-api=opengl`, `audio-display=no`, `terminal=no`, `input-default-bindings=no`,
 `input-vo-keyboard=no`, `osc=no`, `loop-file=<n-1 | inf>` per the play count. Pass
 `MPV_RENDER_PARAM_WL_DISPLAY` so VAAPI/EGL zero-copy interop works. mpv renders each new
-frame into one shared FBO texture; every output draws that texture cover-fitted. If sharing
+frame into one shared FBO texture; every output draws that texture cover-fitted. The video
+fragment shader outputs `vec4(rgb, u_alpha)` and ignores the texture's own alpha: the
+window is opaque and only the fade/dip uniform may make the video translucent. If sharing
 the texture across contexts proves impossible on some driver, fall back to one mpv handle
 per output with audio on the primary only (drift accepted); log it loudly. Gapless: keep the
 next file preloaded as the second playlist entry. Audio: renderer starts with `mute=yes`

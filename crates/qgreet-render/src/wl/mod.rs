@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState, FrameCallbackData},
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
     delegate_dispatch2, delegate_registry,
     dispatch2::Dispatch2,
     output::{OutputHandler, OutputState},
@@ -166,6 +166,9 @@ struct Pane {
     /// `wp_fractional_scale_v1` for this surface, kept so its
     /// `preferred_scale` events can be matched back to this pane.
     fractional: Option<WpFractionalScaleV1>,
+    /// The (logical width, height, scale) the whole-surface opaque region was
+    /// last set for; just enough to avoid a request per frame.
+    opaque: Option<(u32, u32, f32)>,
     /// When this pane last presented a frame (per-output frame timing).
     last_present: Instant,
     /// A `wl_surface.frame` callback is in flight; do not draw until it fires.
@@ -358,6 +361,10 @@ pub(crate) struct State {
     windowed: bool,
     /// Dev/evidence only (`--no-ui`): never build or draw the card scene.
     dev_no_ui: bool,
+    /// Dev/evidence only (`--alpha-check` / `QGREET_ALPHA_CHECK=1`): read the
+    /// default framebuffer alpha after each frame and log any opaque-window
+    /// violation. Safe to leave off; only enabled by the alpha regression run.
+    alpha_check: bool,
     fault: Option<Fault>,
     start: Instant,
     first_frame_sent: bool,
@@ -618,6 +625,7 @@ impl Client {
             pointers: Vec::new(),
             windowed: args.windowed,
             dev_no_ui: false,
+            alpha_check: false,
             fault,
             start,
             first_frame_sent: false,
@@ -652,6 +660,14 @@ impl Client {
             clock_base_elapsed: 0.0,
             standalone: None,
         };
+
+        // The alpha check runs in both modes: `qgreetd` inherits the environment,
+        // so the supervisor-driven path can be checked without a CLI flag.
+        state.alpha_check =
+            args.alpha_check || std::env::var("QGREET_ALPHA_CHECK").as_deref() == Ok("1");
+        if state.alpha_check {
+            tracing::info!("window alpha readback check active");
+        }
 
         // The dev visual flags exist only so the M5 evidence script can capture
         // a no-UI baseline and the `blur:false` card. The supervisor owns the
@@ -1535,6 +1551,7 @@ impl State {
             scale,
             viewport,
             fractional,
+            opaque: None,
             last_present: Instant::now(),
             callback_armed: false,
             frame_ready: true,
@@ -1710,10 +1727,27 @@ impl State {
                 surface.set_buffer_scale(scale_mode.buffer_scale);
             }
 
+            // The greeter paints an opaque window: tell the compositor that
+            // the whole surface is opaque so it never treats a partial-alpha
+            // shadow or glass edge as transparent (and can skip blending).
+            // Surface-local coordinates, so the logical size is the destination.
+            let opaque = (width, height, render_scale);
+            if pane.opaque != Some(opaque) {
+                match Region::new(&self.compositor) {
+                    Ok(region) => {
+                        region.add(0, 0, width as i32, height as i32);
+                        surface.set_opaque_region(Some(region.wl_region()));
+                        pane.opaque = Some(opaque);
+                    }
+                    Err(error) => tracing::warn!(%error, "cannot set the opaque region"),
+                }
+            }
+
             if pane.gl.is_none() {
                 let ptr = surface.id().as_ptr().cast::<c_void>();
                 let gl = self.gl.as_ref();
-                match gl.map(|gl| gl.create_surface(ptr, physical.0, physical.1)) {
+                match gl.map(|gl| gl.create_surface(ptr, physical.0, physical.1, self.alpha_check))
+                {
                     Some(Ok(surface_gl)) => pane.gl = Some(surface_gl),
                     Some(Err(error)) => {
                         tracing::error!(%error, "cannot create the EGL surface for an output");
