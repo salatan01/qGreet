@@ -574,8 +574,14 @@ impl Client {
 
         // mpv is optional: without it the greeter still draws the gradient and
         // can be unlocked. The supervisor is told once (`failed` serial 0).
+        // The supervisor tells us the first video before it is ready to send
+        // `play`; start mpv on it now, in parallel with Wayland setup.
+        let first_video = args
+            .first_video
+            .as_ref()
+            .map(|path| (path.to_string_lossy().into_owned(), args.loops));
         let (video, video_init_error) =
-            match Video::new(&mut gl, display_ptr, args.cache_dir.clone()) {
+            match Video::new(&mut gl, display_ptr, args.cache_dir.clone(), first_video) {
                 Ok(video) => (Some(video), None),
                 Err(error) => {
                     tracing::error!(%error, "mpv is unavailable; keeping the gradient");
@@ -1002,12 +1008,7 @@ impl State {
                     self.unlock_threshold = ui.unlock_threshold;
                     self.card.set_config(&ui);
                     if ui.show_title && self.title_swap.is_none() {
-                        if let Some(path) = self
-                            .video
-                            .as_ref()
-                            .and_then(Video::title_source)
-                            .map(str::to_owned)
-                        {
+                        if let Some(path) = self.video.as_ref().and_then(Video::title_source) {
                             self.card.request_title(Some(&path));
                             self.prepare_titles();
                             if self.card.swap_title() {
@@ -1077,13 +1078,12 @@ impl State {
             return;
         };
         match video.play(serial, path, loops, next.as_deref(), now) {
-            Ok(message) => {
-                if replacement {
-                    // Video change: 350 ms dip through the gradient.
+            Ok(()) => {
+                // A normal video change no longer dips through the gradient:
+                // the worker crossfades once the next video has a fenced first
+                // frame (`docs/ARCHITECTURE.md` 5c).
+                if !replacement {
                     self.dip = Some(now);
-                }
-                if let Some(message) = message {
-                    self.on_video_msg(message, now, &mut false);
                 }
                 self.update_title(path, replacement, now);
             }
@@ -1330,13 +1330,23 @@ impl State {
             tracing::trace!(?message, "handling video message");
             self.on_video_msg(message, now, &mut redraw);
         }
+        // The blend changes every frame even when no new video frame arrived.
+        redraw |= self
+            .video
+            .as_ref()
+            .is_some_and(|video| video.crossfading(now));
         (drew_frame, redraw)
     }
 
     fn current_frame(&self, now: Instant) -> Frame {
         let mut frame = Frame::gradient();
-        frame.video = self.video.as_ref().and_then(Video::texture);
-        frame.video_frame = self.video.as_ref().map_or(0, Video::frame_count);
+        if let Some(video) = self.video.as_ref() {
+            let frames = video.frames(now);
+            frame.video = frames.a;
+            frame.video_next = frames.b;
+            frame.video_mix = frames.mix;
+            frame.video_frame = frames.generation;
+        }
         frame.video_alpha = 1.0;
         if let Some(poster) = self.poster {
             let fade = self.poster_started.map_or(0.0, |start| {
@@ -1800,6 +1810,22 @@ impl State {
                             scale = render_scale,
                             "frame"
                         );
+                        if std::env::var("QGREET_FRAME_TRACE").as_deref() == Ok("1") {
+                            tracing::info!(
+                                elapsed_ms = self.start.elapsed().as_millis(),
+                                serial,
+                                hidden,
+                                poster = frame.poster.is_some(),
+                                poster_alpha = format_args!("{:.3}", frame.poster_alpha),
+                                video = frame.video.is_some(),
+                                video_next = frame.video_next.is_some(),
+                                video_mix = format_args!("{:.3}", frame.video_mix),
+                                video_alpha = format_args!("{:.3}", frame.video_alpha),
+                                dip_alpha = format_args!("{:.3}", frame.dip_alpha),
+                                video_frame = frame.video_frame,
+                                "frame trace"
+                            );
+                        }
                     }
                     Err(error) => {
                         tracing::error!(%error, "EGL draw failed");
@@ -1867,6 +1893,8 @@ fn load_poster(gl: &mut Gl, path: &Path) -> Option<TextureRef> {
             Some(TextureRef {
                 texture,
                 aspect: poster.width as f32 / poster.height as f32,
+                width: poster.width,
+                height: poster.height,
             })
         }
         Err(error) => {

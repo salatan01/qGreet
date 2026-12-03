@@ -18,7 +18,11 @@ pub struct Args {
     pub cache_dir: Option<PathBuf>,
     /// Standalone-mode playlist, played in order.
     pub videos: Vec<PathBuf>,
-    /// Loop count for standalone playback (0 = forever).
+    /// The video the supervisor will `play` first. The renderer starts loading
+    /// it immediately, in parallel with Wayland setup, so the first frame does
+    /// not wait for the supervisor's round trip.
+    pub first_video: Option<PathBuf>,
+    /// Loop count for standalone playback and `--first-video` (0 = forever).
     pub loops: u32,
     /// Dev/evidence only: draw the video with no card at all, so a test can
     /// compare against the untouched video. Ignored with `--ipc-fd`.
@@ -76,6 +80,14 @@ impl Args {
                 "--video" => {
                     if let Some(value) = take_path(&arguments, index, "--video") {
                         args.videos.push(value);
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                }
+                "--first-video" => {
+                    if let Some(value) = take_path(&arguments, index, "--first-video") {
+                        args.first_video = Some(value);
                         index += 2;
                     } else {
                         index += 1;

@@ -304,55 +304,11 @@ impl Gl {
         })
     }
 
-    /// Create the shared video FBO + RGBA texture mpv renders into. The texture
-    /// is shared with every output context (they share with `share_gl`).
-    pub(crate) fn create_video_fbo(
-        &mut self,
-        width: u32,
-        height: u32,
-    ) -> Result<VideoFbo, GlError> {
-        let (width, height) = nonzero_size(width, height)?;
-        self.with_share_current(|gl| {
-            // SAFETY: the share context is current and owns the new objects.
-            unsafe {
-                let texture = create_rgba_texture(gl, width.get(), height.get(), None)?;
-                let fbo = gl.create_framebuffer().map_err(GlError::Gl)?;
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-                gl.framebuffer_texture_2d(
-                    glow::FRAMEBUFFER,
-                    glow::COLOR_ATTACHMENT0,
-                    glow::TEXTURE_2D,
-                    Some(texture),
-                    0,
-                );
-                let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                if status != glow::FRAMEBUFFER_COMPLETE {
-                    return Err(GlError::Gl(format!(
-                        "video FBO is incomplete (status {status:#x})"
-                    )));
-                }
-                Ok(VideoFbo {
-                    fbo,
-                    texture,
-                    width: width.get(),
-                    height: height.get(),
-                })
-            }
-        })?
-    }
-
-    /// Delete a video FBO and its texture (with the share context current).
-    pub(crate) fn delete_video_fbo(&mut self, fbo: VideoFbo) {
-        if let Err(error) = self.with_share_current(|gl| {
-            // SAFETY: the share context is current and owns both objects.
-            unsafe {
-                gl.delete_framebuffer(fbo.fbo);
-                gl.delete_texture(fbo.texture);
-            }
-        }) {
-            tracing::debug!(%error, "cannot delete the video FBO");
-        }
+    /// Create a surfaceless context in the share group for the mpv worker
+    /// thread. The caller moves it to that thread and makes it current there.
+    pub(crate) fn create_video_context(&self) -> Result<NotCurrentContext, GlError> {
+        let (context, _api) = create_context(self.display, &self.config, self.share.as_ref())?;
+        Ok(context)
     }
 
     /// Upload RGBA8 pixels (top row first) into a shared texture. The rows are
@@ -477,25 +433,37 @@ impl Gl {
         })?
     }
 
-    /// GPU-downscale `source` into `target` (linear, whole image).
-    pub(crate) fn blit(
+    /// GPU-downscale a shared video texture into `target`. The texture is
+    /// owned by the mpv worker; the caller only passes a published (fenced)
+    /// frame, so the read is safe without touching the worker's context.
+    pub(crate) fn blit_texture(
         &mut self,
-        source: &VideoFbo,
+        texture: glow::Texture,
+        source_width: u32,
+        source_height: u32,
         target: glow::Framebuffer,
         width: u32,
         height: u32,
     ) -> Result<(), GlError> {
         self.with_share_current(|gl| {
-            // SAFETY: both FBOs belong to the current share group and are
-            // complete; the blit reads and writes disjoint attachments.
+            // SAFETY: the texture and target belong to the share group. A
+            // temporary read FBO attaches the texture only for this blit.
             unsafe {
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(source.fbo));
+                let read = gl.create_framebuffer().map_err(GlError::Gl)?;
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
+                gl.framebuffer_texture_2d(
+                    glow::READ_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(texture),
+                    0,
+                );
                 gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target));
                 gl.blit_framebuffer(
                     0,
                     0,
-                    source.width as i32,
-                    source.height as i32,
+                    source_width as i32,
+                    source_height as i32,
                     0,
                     0,
                     width as i32,
@@ -505,9 +473,10 @@ impl Gl {
                 );
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
                 gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                gl.delete_framebuffer(read);
+                Ok(())
             }
-        })?;
-        Ok(())
+        })?
     }
 
     /// Start an asynchronous readback of `fbo` into a pixel-pack buffer.
@@ -793,13 +762,64 @@ fn nonzero_size(width: u32, height: u32) -> Result<(NonZeroU32, NonZeroU32), GlE
 
 /// Make the EGL context current with no surface. mpv's render context only
 /// needs the share group, not a window.
-fn make_surfaceless_current(
+pub(crate) fn make_surfaceless_current(
     context: glutin::context::NotCurrentContext,
 ) -> Result<glutin::api::egl::context::PossiblyCurrentContext, GlError> {
     match context {
         glutin::context::NotCurrentContext::Egl(context) => Ok(context.make_current_surfaceless()?),
         #[allow(unreachable_patterns)]
         _ => Err(GlError::Gl("the EGL backend is required".into())),
+    }
+}
+
+/// Create a video FBO + texture in the caller's current context.
+///
+/// # Safety
+/// A GL context in the greeter's share group must be current on this thread.
+pub(crate) unsafe fn create_shared_video_fbo(
+    gl: &glow::Context,
+    width: u32,
+    height: u32,
+) -> Result<VideoFbo, GlError> {
+    let (width, height) = nonzero_size(width, height)?;
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let texture = create_rgba_texture(gl, width.get(), height.get(), None)?;
+        let fbo = gl.create_framebuffer().map_err(GlError::Gl)?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(texture),
+            0,
+        );
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            return Err(GlError::Gl(format!(
+                "video FBO is incomplete (status {status:#x})"
+            )));
+        }
+        Ok(VideoFbo {
+            fbo,
+            texture,
+            width: width.get(),
+            height: height.get(),
+        })
+    }
+}
+
+/// Delete a video FBO + texture in the caller's current context.
+///
+/// # Safety
+/// A GL context in the greeter's share group must be current on this thread,
+/// and `fbo` must not be used afterwards.
+pub(crate) unsafe fn delete_shared_video_fbo(gl: &glow::Context, fbo: VideoFbo) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        gl.delete_framebuffer(fbo.fbo);
+        gl.delete_texture(fbo.texture);
     }
 }
 
@@ -1632,8 +1652,12 @@ pub(crate) struct SurfaceGl {
 pub(crate) struct Frame {
     pub poster: Option<TextureRef>,
     pub video: Option<TextureRef>,
+    /// The incoming video during a crossfade (`docs/ARCHITECTURE.md` 5c).
+    pub video_next: Option<TextureRef>,
     pub poster_alpha: f32,
     pub video_alpha: f32,
+    /// Opacity of `video_next` over `video` in `[0, 1]`.
+    pub video_mix: f32,
     /// Gradient drawn over the video (the 350 ms dip on a video change).
     pub dip_alpha: f32,
     /// Monotonic count of video frames rendered so far; the glass blur is only
@@ -1653,6 +1677,8 @@ impl Frame {
 pub(crate) struct TextureRef {
     pub texture: glow::Texture,
     pub aspect: f32,
+    pub width: u32,
+    pub height: u32,
 }
 
 impl std::fmt::Debug for SurfaceGl {
@@ -1726,6 +1752,13 @@ impl SurfaceGl {
                 && frame.video_alpha > 0.0
             {
                 self.draw_texture(video, frame.video_alpha, output_aspect);
+            }
+            if let Some(next) = frame.video_next
+                && frame.video_mix > 0.0
+            {
+                // Fade the incoming video in over the outgoing one; the worker
+                // only retires the old slot after this window.
+                self.draw_texture(next, frame.video_alpha * frame.video_mix, output_aspect);
             }
             if frame.dip_alpha > 0.0 {
                 // The dip is the gradient itself fading in and out over the
