@@ -232,6 +232,15 @@ impl Video {
         let notify = wakeup.clone();
         mpv.set_wakeup_callback(move || notify.notify());
 
+        // mpv explains decoder selection in its own log. libmpv2 exposes the
+        // event but not `mpv_request_log_messages`, so this one call goes
+        // through the sys crate.
+        // SAFETY: `mpv.ctx` is the live handle owned by `mpv` until process
+        // exit, and `c"debug"` is a valid NUL-terminated string.
+        let requested =
+            unsafe { libmpv2_sys::mpv_request_log_messages(mpv.ctx.as_ptr(), c"debug".as_ptr()) };
+        tracing::debug!(code = requested, "requested mpv debug log messages");
+
         // The render context borrows the handle for the process lifetime. The
         // greeter is a one-shot process and the supervisor kills the group on
         // exit, so leaking the handle is the honest lifetime (and lets the
@@ -480,6 +489,18 @@ impl Video {
                     }
                 }
                 Ok(Event::EndFile(reason)) => self.end_file(reason, messages),
+                Ok(Event::LogMessage {
+                    prefix,
+                    level,
+                    text,
+                    log_level,
+                }) => {
+                    if mpv_log_is_debug(prefix, text) {
+                        tracing::debug!(prefix, level, ?log_level, text, "mpv log");
+                    } else {
+                        tracing::trace!(prefix, level, text, "mpv log");
+                    }
+                }
                 Ok(Event::Shutdown) => {
                     tracing::debug!("mpv shut down");
                 }
@@ -879,8 +900,41 @@ pub(crate) fn progress(now: Instant, started: Instant, total: Duration) -> f32 {
     (now.saturating_duration_since(started).as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0)
 }
 
+/// mpv log namespaces that explain why a decoder was or was not selected.
+/// Everything else stays at trace: mpv's debug log is very chatty.
+fn mpv_log_is_debug(prefix: &str, text: &str) -> bool {
+    prefix == "hwdec"
+        || prefix.starts_with("vd")
+        || prefix.starts_with("vaapi")
+        || text.contains("hardware decoding")
+        || text.contains("hwdec")
+        || text.contains("vaapi")
+}
+
 #[cfg(test)]
 mod tests {
+    use super::mpv_log_is_debug;
+
+    #[test]
+    fn forwards_hwdec_and_video_decoder_logs_at_debug() {
+        assert!(mpv_log_is_debug("hwdec", "Using hardware decoding (vaapi)"));
+        assert!(mpv_log_is_debug("vd", "Using decoder: h264"));
+    }
+
+    #[test]
+    fn forwards_decoder_selection_reported_by_cplayer_at_debug() {
+        assert!(mpv_log_is_debug(
+            "cplayer",
+            "Using hardware decoding (vaapi)."
+        ));
+        assert!(mpv_log_is_debug("cplayer", "hwdec: no"));
+    }
+
+    #[test]
+    fn keeps_unrelated_mpv_debug_noise_at_trace() {
+        assert!(!mpv_log_is_debug("cplayer", "starting playback"));
+    }
+
     use super::{cover_uv, dip_alpha, event_error_fails_video, loop_file, progress, stall_expired};
     use std::time::{Duration, Instant};
 

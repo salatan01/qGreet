@@ -59,6 +59,11 @@
               # wtype / wlrctl = input injection for the nested-niri tests (M3/M5)
               weston sway wtype wlrctl grim wayland-utils wev
               ffmpeg mpv imagemagick
+              # VAAPI plugin for the Intel GPU. NixOS does not put it in
+              # /run/opengl-driver/lib/dri unless the host enables it, so the
+              # dev shell supplies one for diagnosis only (the packaged
+              # renderer still searches the host's driver directory).
+              intel-media-driver
               pipewire wireplumber            # wpctl for the volume path
               # the real compositor, for nested/manual runs (never as the dev machine's session)
               niri
@@ -73,6 +78,12 @@
             RUST_SRC_PATH = "${toolchainFor pkgs}/lib/rustlib/src/rust/library";
 
             shellHook = ''
+              # libva only searches its built-in directory unless told otherwise.
+              # Keep an explicit user value; otherwise search the dev plugin and
+              # the host's NixOS graphics drivers.
+              if [ -z "''${LIBVA_DRIVERS_PATH:-}" ]; then
+                export LIBVA_DRIVERS_PATH="${pkgs.intel-media-driver}/lib/dri:/run/opengl-driver/lib/dri"
+              fi
               echo "qgreet-rs devShell: $(rustc --version)"
               echo "  just check   fmt + clippy + nextest (the gate)"
               echo "  just shot    windowed render in nested niri -> shots/"

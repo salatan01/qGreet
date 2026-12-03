@@ -905,6 +905,7 @@ dependencies = [
  "glutin",
  "libc",
  "libmpv2",
+ "libmpv2-sys",
  "qgreet-proto",
  "raw-window-handle",
  "rustix",

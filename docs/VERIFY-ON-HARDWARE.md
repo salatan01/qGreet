@@ -165,6 +165,47 @@ within 45 seconds (the outer timeout stops the process by 50 seconds). Do not ed
 time limit. If anything grabs the screen unexpectedly, switch to tty with Ctrl+Alt+F2 and run
 `just panic`.
 
+## VAAPI driver discovery (`[U]`; do not tick until the owner rebuilds)
+
+The renderer now forwards mpv's decoder log at `RUST_LOG=debug`, so the reason for a
+software fallback is visible:
+
+```
+systemctl --user restart qgreet
+journalctl --user -u qgreet -b --since '1 min ago' -o cat | \
+  grep -E 'requested mpv debug|hwdec|vaapi|Using hardware decoding|Using software decoding|video decoding'
+```
+
+On this machine (Intel ADL GT2) the current host has no `iHD_drv_video.so`: the log shows
+`libva: Trying to open /run/opengl-driver/lib/dri/iHD_drv_video.so` followed by
+`va_openDriver() returns -1` and `Using software decoding.`, and `video decoding hwdec=no`.
+The dev shell proves the code path works when the plugin is present: it reported
+`Using hardware decoding (vaapi)` and `video decoding hwdec=vaapi`.
+
+The host driver is a system graphics setting, not a qGreet dependency. Add to the NixOS
+configuration and rebuild/reboot:
+
+```nix
+hardware.graphics.extraPackages = with pkgs; [
+  intel-media-driver
+];
+```
+
+After the rebuild, check the plugin and the environment, then re-run the greeter:
+
+```
+ls -l /run/opengl-driver/lib/dri/iHD_drv_video.so
+systemctl --user show-environment | grep LIBVA_DRIVERS_PATH
+systemctl --user restart qgreet
+journalctl --user -u qgreet -b --since '1 min ago' -o cat | \
+  grep -E 'Using hardware decoding|video decoding'
+```
+
+Pass this box when the log contains `Using hardware decoding (vaapi)` and
+`video decoding hwdec=vaapi`. The packaged renderer wrapper sets
+`LIBVA_DRIVERS_PATH=/run/opengl-driver/lib/dri` unless the owner already set it; do not
+force `LIBVA_DRIVER_NAME`.
+
 ## UI pass - fluid pacing and 1.25 sharpness (before M6)
 
 Owner asked for two things on the real panel (eDP-1, niri `scale 1.25`, 1920x1080 @60):

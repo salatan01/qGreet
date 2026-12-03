@@ -34,5 +34,6 @@ glutin = { workspace = true }
 glow = { workspace = true }
 raw-window-handle = { workspace = true }
 libmpv2 = { workspace = true }
+libmpv2-sys = { workspace = true }
 libc = { workspace = true }
 rustix = { workspace = true }
