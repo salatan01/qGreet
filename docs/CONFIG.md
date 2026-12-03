@@ -21,7 +21,7 @@ The supervisor watches the config directory (inotify, 300 ms debounce). All keys
 
 | Change | Effect |
 |---|---|
-| `videoDirectory`, `recursive` | rescan, fresh bag, **immediate** switch (new `play`, with the dip), also when `playback` is 0 |
+| `videoDirectory`, `recursive` | rescan, fresh bag, **immediate** switch (new `play`, crossfading), also when `playback` is 0 |
 | `mode`, `fixedFile`, `playback` | applies from the next pick (switching to `fixed` plays immediately) |
 | `volume`, `unmuteOnStart` | volume is re-applied immediately |
 | UI keys (`userName`, `timeFormat`, `dateFormat`, `blur`, `showTitle`, `unlockThreshold`, `monitors`, `hwdec`...) | pushed to the renderer; `hwdec` applies to the next video |
@@ -40,7 +40,7 @@ The supervisor watches the config directory (inotify, 300 ms debounce). All keys
 | `unmuteOnStart` | bool | `true` | unmute the sink when `volume` is applied |
 | `audio` | bool | `true` | `false` = mpv uses the null audio output |
 | `hwdec` | string | `"auto-safe"` | mpv hwdec value (`auto-safe`, `vaapi`, `no`, ...) |
-| `dipMs` | int 0-2000 | `350` | dip-through-gradient duration when the video changes |
+| `dipMs` | int 0-2000 | `350` | entrance dip and title fade; a later video change crossfades over 200 ms instead |
 | `monitors` | `"all"` \| `"primary"` \| string[] | `"all"` | which outputs get a window; names as reported by the compositor; `"primary"` = the first advertised output; a name list that matches no output shows every output (fail open) |
 | `userName` | string or null | `null` | shown name; `null` = login name (`$USER`, then passwd entry) |
 | `timeFormat` | string | `"%H:%M"` | chrono/strftime format |

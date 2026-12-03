@@ -127,8 +127,10 @@ bottom-left corner at the same output margin as the card. It shows the cleaned v
 basename (`_` -> space, last extension removed), ellipsized to 40 % of the output width
 with a Unicode ellipsis, drawn at native physical pixels with a soft text-shaped shadow.
 It fades in after the card entrance, follows the card's drag/unlock opacity, and fades
-out/in through the video dip; the replacement texture is uploaded before the dip midpoint
-and the old title stays visible if that upload fails. `showTitle: false` removes the
+out/in around a video change (the video itself crossfades; the title keeps its own
+dip-length fade so the texture swap stays invisible); the replacement texture is
+uploaded before the fade midpoint and the old title stays visible if that upload fails.
+`showTitle: false` removes the
 layer, leaving the video and card pixels unchanged.
 
 **Output roles**: Wayland has no "primary" output. Define primary = the first output the
@@ -267,8 +269,8 @@ with the video that just ended. History is `$XDG_STATE_HOME/qgreet/history.json`
 files leave it. If the history is unwritable or corrupt: continue in memory, log once.
 Modes: `random` (bag), `sequential` (sorted by name, wraps), `fixed` (one file).
 Source change: a different `videoDirectory` set (or `recursive`) starts a fresh bag and
-takes effect **immediately**: the supervisor sends a new `play` (the renderer dips through
-the gradient), so it works even when `playback` is 0 (loop forever). Changes to `mode`,
+takes effect **immediately**: the supervisor sends a new `play` (the renderer crossfades
+to it), so it works even when `playback` is 0 (loop forever). Changes to `mode`,
 `fixedFile` and `playback` apply from the next pick, except that switching to `fixed` also
 plays immediately. **[call]**
 

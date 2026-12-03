@@ -415,12 +415,13 @@ pre-picked `pending` video is primed with `--first-video` before the supervisor'
    of any visible frame with no video. Success is
 
    ```
-   playback analysis: frames=353 visible=335 gap=0 max_mix=1.000 rising=13 (first_frame_ms=427)
+   playback analysis: frames=324 visible=316 gap=0 max_mix=1.000 rising=11 max_title_dip=0.992 (first_frame_ms=444)
    OK: primed start, 7 crossfades, no gradient gap, all clips played and ended
    ```
 
    This runs on llvmpipe, so `first_frame_ms` here is not hardware-representative; the
-   deterministic assertions are the primed order, `gap=0` and the rising `video_mix`.
+   deterministic assertions are the primed order, `gap=0`, the rising `video_mix` and the
+   title fade (`max_title_dip`) around a change.
 
 2. **Hardware startup frame** (`[U]`; windowed, safe). The 150 ms target is a hardware
    number; llvmpipe startup is ~400-800 ms and tells us nothing about it. On the real GPU,

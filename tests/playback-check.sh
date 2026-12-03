@@ -128,6 +128,8 @@ analysis="$(awk '
     video  = field($0, "video")
     vnext  = field($0, "video_next")
     mix    = field($0, "video_mix") + 0
+    tdip   = field($0, "title_dip_alpha") + 0
+    if (tdip > max_tdip) max_tdip = tdip
     frames++
     if (hidden == "false") {
       visible++
@@ -140,8 +142,8 @@ analysis="$(awk '
     }
   }
   END {
-    printf "frames=%d visible=%d gap=%d max_mix=%.3f rising=%d\n",
-      frames, visible, gap, max_mix, rising
+    printf "frames=%d visible=%d gap=%d max_mix=%.3f rising=%d max_title_dip=%.3f\n",
+      frames, visible, gap, max_mix, rising, max_tdip
   }
 ' "$log")"
 echo "playback analysis: $analysis (first_frame_ms=$first_frame)"
@@ -151,6 +153,7 @@ visible="$(echo "$analysis" | sed -n 's/.*visible=\([0-9]*\).*/\1/p')"
 gap="$(echo "$analysis" | sed -n 's/.*gap=\([0-9]*\).*/\1/p')"
 max_mix="$(echo "$analysis" | sed -n 's/.*max_mix=\([0-9.]*\).*/\1/p')"
 rising="$(echo "$analysis" | sed -n 's/.*rising=\([0-9]*\).*/\1/p')"
+max_title_dip="$(echo "$analysis" | sed -n 's/.*max_title_dip=\([0-9.]*\).*/\1/p')"
 
 [ "${frames:-0}" -ge 100 ] || fail "too few traced frames ($frames); did it render?"
 [ "${visible:-0}" -ge 50 ] || fail "too few visible frames ($visible)"
@@ -158,5 +161,7 @@ rising="$(echo "$analysis" | sed -n 's/.*rising=\([0-9]*\).*/\1/p')"
 [ "${rising:-0}" -ge 3 ] || fail "the crossfade never passed through mid-blend (rising=$rising)"
 awk -v m="${max_mix:-0}" 'BEGIN { exit !(m >= 0.5) }' ||
   fail "the crossfade never progressed past the old frame (max_mix=$max_mix)"
+awk -v d="${max_title_dip:-0}" 'BEGIN { exit !(d >= 0.5) }' ||
+  fail "the title never faded around the change (max_title_dip=$max_title_dip)"
 
 echo "OK: primed start, $crossfades crossfades, no gradient gap, all clips played and ended"
