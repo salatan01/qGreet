@@ -139,6 +139,16 @@ fn pending_is_replayed_and_poster_args_follow_the_cache_file() {
         flag_value(&args, "--cache-dir").is_some(),
         "--cache-dir accompanies an enabled poster cache: {args:?}"
     );
+    assert_eq!(
+        flag_value(&args, "--first-video"),
+        Some(pending.as_str()),
+        "the renderer primes the pending video before the scan: {args:?}"
+    );
+    assert_eq!(
+        flag_value(&args, "--loops"),
+        Some("0"),
+        "--first-video gets the configured loop count: {args:?}"
+    );
 
     harness.signal_term();
     assert!(harness.wait_exit(Duration::from_secs(3)).success());
@@ -159,6 +169,44 @@ fn pending_is_replayed_and_poster_args_follow_the_cache_file() {
         "no poster file means no --poster: {args:?}"
     );
     assert!(flag_value(&args, "--cache-dir").is_some());
+
+    harness.signal_term();
+    assert!(harness.wait_exit(Duration::from_secs(3)).success());
+}
+
+#[test]
+fn poster_off_still_primes_the_pending_video() {
+    let mut harness = Harness::new();
+    harness.add_videos(&["a.mkv", "b.mkv", "c.mkv"]);
+    harness.modes = "unlock;normal".into();
+    harness.write_config(config(&harness.videos, 0));
+    harness.spawn();
+
+    harness.wait_for_play(1, SHORT);
+    assert!(harness.wait_exit(Duration::from_secs(5)).success());
+    let pending = harness.history().expect("history written on unlock")["pending"]
+        .as_str()
+        .expect("pending is written on unlock")
+        .to_owned();
+
+    let mut off = config(&harness.videos, 0);
+    off["poster"] = json!(false);
+    harness.write_config(off);
+    harness.respawn();
+    let replay =
+        harness.wait_for_fake(SHORT, |event| event["event"] == "play" && event["run"] == 1);
+    assert_eq!(replay["path"].as_str(), Some(pending.as_str()));
+
+    let args = spawn_args(&harness, 1);
+    assert!(
+        flag_value(&args, "--poster").is_none() && flag_value(&args, "--cache-dir").is_none(),
+        "a disabled poster passes neither --poster nor --cache-dir: {args:?}"
+    );
+    assert_eq!(
+        flag_value(&args, "--first-video"),
+        Some(pending.as_str()),
+        "priming does not depend on the poster: {args:?}"
+    );
 
     harness.signal_term();
     assert!(harness.wait_exit(Duration::from_secs(3)).success());

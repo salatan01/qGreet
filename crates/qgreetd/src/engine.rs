@@ -98,10 +98,55 @@ impl Engine {
         if !self.cfg.poster {
             return None;
         }
-        let pending = self.history.pending.as_deref()?;
+        // The poster must belong to the video we actually prime; a stale
+        // `pending` used to show a different video for a moment.
+        let (pending, reason) = self.spawn_pending()?;
+        if reason != "ok" {
+            return None;
+        }
         let key = poster_cache::video_key(Path::new(pending)).ok()?;
         let poster = self.paths.poster_cache_dir().join(format!("{key}.poster"));
         poster.is_file().then_some(poster)
+    }
+
+    /// The cheap pre-scan check shared by `--first-video` and `--poster`.
+    fn spawn_pending(&self) -> Option<(&str, &'static str)> {
+        let pending = self.history.pending.as_deref()?;
+        if self.cfg.mode != Mode::Random {
+            return Some((pending, "mode"));
+        }
+        if self.history.source_key != self.source_key {
+            return Some((pending, "source-mismatch"));
+        }
+        if self.history.played.iter().any(|played| played == pending) {
+            return Some((pending, "played"));
+        }
+        if !Path::new(pending).is_file() {
+            return Some((pending, "missing"));
+        }
+        Some((pending, "ok"))
+    }
+
+    /// The video this boot will play, if `pending` is still safe to start
+    /// before the scan. The renderer primes it while Wayland comes up, so the
+    /// first frame does not wait for the scan/hello/play round trip.
+    ///
+    /// This is deliberately cheap and conservative: a wrong answer only costs
+    /// a preloaded file that is never shown, while a missing one costs startup
+    /// latency. `Playlist::start` remains the authority.
+    pub fn first_video_for_spawn(&self) -> Option<String> {
+        let (pending, reason) = match self.spawn_pending() {
+            Some((pending, reason)) => (Some(pending), reason),
+            None => (None, "no-pending"),
+        };
+        let valid = reason == "ok";
+        tracing::info!(
+            pending = pending.unwrap_or("-"),
+            pending_valid = valid,
+            reason,
+            "pending check"
+        );
+        valid.then(|| pending.unwrap_or_default().to_owned())
     }
 
     pub fn cache_dir(&self) -> Option<PathBuf> {

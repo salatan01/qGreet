@@ -214,6 +214,12 @@ impl Supervisor {
         if let Some(poster) = self.engine.poster_for_spawn() {
             command.arg("--poster").arg(poster);
         }
+        if let Some(video) = self.engine.first_video_for_spawn() {
+            command.arg("--first-video").arg(video);
+            command
+                .arg("--loops")
+                .arg(self.engine.cfg.playback.to_string());
+        }
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())

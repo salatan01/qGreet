@@ -109,7 +109,10 @@ impl Config {
             user_name: None,
             time_format: "%H:%M".to_owned(),
             date_format: "%A, %-d %B".to_owned(),
-            poster: true,
+            // Off by default: the renderer primes `pending` before the supervisor's
+            // `play`, so the live video is already loading and a poster only adds a
+            // possible wrong-video flash and a 640 px stretched frame.
+            poster: false,
             poster_cache_mb: 64,
             blur: true,
             show_title: true,
@@ -566,7 +569,7 @@ mod tests {
         assert_eq!(config.user_name, None);
         assert_eq!(config.time_format, "%H:%M");
         assert_eq!(config.date_format, "%A, %-d %B");
-        assert!(config.poster);
+        assert!(!config.poster);
         assert_eq!(config.poster_cache_mb, 64);
         assert!(config.blur);
         assert!(config.show_title);
@@ -670,7 +673,7 @@ mod tests {
         assert_eq!(config.hwdec, "auto-safe");
         assert_eq!(config.dip_ms, 350);
         assert_eq!(config.monitors, Monitors::All);
-        assert!(config.poster && config.blur);
+        assert!(!config.poster && config.blur);
         assert!(config.show_title);
         assert_eq!(config.poster_cache_mb, 64);
         assert_eq!(config.unlock_threshold, 0.2);
