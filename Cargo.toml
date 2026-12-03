@@ -54,7 +54,6 @@ libmpv2-sys = "4.0.1"
 libc = "0.2.191"
 cosmic-text = "0.19.0"
 fontdb = "0.23.0"
-bytemuck = "1.25.2"
 # dev
 tempfile = "3.27.0"
 proptest = "1.12.0"
