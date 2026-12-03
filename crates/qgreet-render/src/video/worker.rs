@@ -1230,12 +1230,15 @@ impl Worker {
         if !slot.playing || slot.preloaded || slot.paused || slot.ended || slot.failed {
             return;
         }
-        let (Some(duration), Some(started_at)) = (slot.duration, slot.started_at) else {
+        let position = slot
+            .started_at
+            .map(|started_at| now.saturating_duration_since(started_at).as_secs_f64());
+        // Unknown duration or start: no early boundary, the end-of-file path in
+        // `after_ended` does the hand-over instead.
+        let Some(remaining) = boundary_remaining(slot.duration, position) else {
             return;
         };
-        let position = now.saturating_duration_since(started_at).as_secs_f64();
-        let remaining = duration - position;
-        if remaining > CROSSFADE.as_secs_f64() + 0.005 {
+        if !boundary_due(remaining) {
             return;
         }
         let repeat = slot.more_plays()
@@ -1425,6 +1428,19 @@ fn more_plays(loops: u32, plays_done: u32) -> bool {
 fn crossfade_gains(mix: f32) -> (f32, f32) {
     let theta = mix.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
     (theta.cos(), theta.sin())
+}
+
+/// True when the active play is within `CROSSFADE` of its end, so the repeat can
+/// begin while both plays are still moving.
+fn boundary_due(remaining: f64) -> bool {
+    remaining <= CROSSFADE.as_secs_f64() + 0.005
+}
+
+/// Time left before the crossfade must start, or `None` when the duration or
+/// start time is unknown. `None` means no early boundary: the end-of-file path
+/// in `after_ended` is the fallback.
+fn boundary_remaining(duration: Option<f64>, position: Option<f64>) -> Option<f64> {
+    Some(duration? - position?)
 }
 
 fn end_file(slot: &mut Slot, reason: EndFileReason) -> Option<End> {
@@ -1667,7 +1683,7 @@ pub(super) fn spawn(
 
 #[cfg(test)]
 mod tests {
-    use super::{crossfade_gains, more_plays};
+    use super::{boundary_due, boundary_remaining, crossfade_gains, more_plays};
 
     #[test]
     fn plays_remaining_matches_the_playback_setting() {
@@ -1701,5 +1717,23 @@ mod tests {
             let power = out * out + into * into;
             assert!((power - 1.0).abs() < 1e-4, "power at {mix} was {power}");
         }
+    }
+
+    #[test]
+    fn an_unknown_duration_defers_to_the_end_of_file_fallback() {
+        // No early boundary without both a duration and a start time; the EOF
+        // hand-over in `after_ended` is the fallback.
+        assert_eq!(boundary_remaining(None, Some(2.9)), None);
+        assert_eq!(boundary_remaining(Some(3.0), None), None);
+        assert_eq!(boundary_remaining(Some(3.0), Some(2.5)), Some(0.5));
+
+        // The early boundary starts at the last `CROSSFADE` of the play.
+        assert!(!boundary_due(0.5));
+        assert!(!boundary_due(0.206));
+        assert!(boundary_due(0.205));
+        assert!(boundary_due(0.2));
+        assert!(boundary_due(0.0));
+        // A late poll (position already past the end) must still hand over once.
+        assert!(boundary_due(-0.1));
     }
 }
