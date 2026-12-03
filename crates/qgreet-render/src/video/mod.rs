@@ -121,6 +121,9 @@ pub(crate) struct Frames {
     pub b: Option<TextureRef>,
     pub mix: f32,
     pub generation: u64,
+    /// Playback position of `a`/`b` in milliseconds (`None` when unknown).
+    pub a_time_ms: Option<i64>,
+    pub b_time_ms: Option<i64>,
     /// The crossfade is mid-way: the UI must keep redrawing while the card is
     /// hidden too, otherwise the blend freezes until the old slot retires.
     pub crossfading: bool,
@@ -256,6 +259,8 @@ impl Video {
                 b: published.b,
                 mix,
                 generation: published.generation,
+                a_time_ms: published.time_ms,
+                b_time_ms: published.next_time_ms,
                 crossfading: mix < 1.0,
             }
         } else {
@@ -264,6 +269,8 @@ impl Video {
                 b: None,
                 mix: 0.0,
                 generation: published.generation,
+                a_time_ms: published.time_ms,
+                b_time_ms: None,
                 crossfading: false,
             }
         }
@@ -586,14 +593,6 @@ fn write_poster(bottom_up: &[u8], width: u32, height: u32, path: &Path) {
 }
 
 /// `loop-file` counts *additional* plays; `loops` counts total plays.
-pub(super) fn loop_file(loops: u32) -> String {
-    match loops {
-        0 => "inf".to_owned(),
-        1 => "no".to_owned(),
-        loops => (loops - 1).to_string(),
-    }
-}
-
 /// Cover-fit UV transform `(scale.x, scale.y, offset.x, offset.y)` for a
 /// `source_aspect` texture drawn into an `output_aspect` viewport.
 pub(crate) fn cover_uv(source_aspect: f32, output_aspect: f32) -> [f32; 4] {
@@ -623,6 +622,25 @@ pub(crate) fn progress(now: Instant, started: Instant, total: Duration) -> f32 {
         return 1.0;
     }
     (now.saturating_duration_since(started).as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0)
+}
+
+/// Poster opacity at `now`, or `None` when the poster must not be drawn.
+///
+/// The poster belongs only to the very first video frame of this process: it
+/// may be drawn before that frame (full opacity) and while its one dissolve
+/// runs. After that it is suppressed even if a stale texture is still loaded,
+/// so a repeat or a switch can never flash it again.
+pub(crate) fn poster_alpha(
+    started_once: bool,
+    poster_started: Option<Instant>,
+    now: Instant,
+) -> Option<f32> {
+    if !started_once {
+        return Some(1.0);
+    }
+    let started = poster_started?;
+    let fade = progress(now, started, POSTER_DISSOLVE);
+    (fade < 1.0).then_some(1.0 - fade)
 }
 
 /// mpv log namespaces that explain why a decoder was or was not selected.
@@ -660,16 +678,24 @@ mod tests {
         assert!(!mpv_log_is_debug("cplayer", "starting playback"));
     }
 
-    use super::{cover_uv, dip_alpha, loop_file, progress};
+    use super::{POSTER_DISSOLVE, cover_uv, dip_alpha, poster_alpha, progress};
     use std::time::{Duration, Instant};
 
     #[test]
-    fn loop_file_maps_the_play_count_to_mpv_semantics() {
-        // `loops` counts total plays: 3 plays = 2 extra loops.
-        assert_eq!(loop_file(1), "no");
-        assert_eq!(loop_file(2), "1");
-        assert_eq!(loop_file(3), "2");
-        assert_eq!(loop_file(0), "inf");
+    fn the_poster_is_only_drawn_before_the_first_video_frame_and_its_dissolve() {
+        let now = Instant::now();
+        assert_eq!(poster_alpha(false, None, now), Some(1.0));
+        let start = now;
+        assert_eq!(poster_alpha(true, Some(start), start), Some(1.0));
+        let mid = poster_alpha(true, Some(start), start + POSTER_DISSOLVE / 2);
+        assert!((mid.unwrap_or(-1.0) - 0.5).abs() < 0.05, "mid was {mid:?}");
+        assert_eq!(
+            poster_alpha(true, Some(start), start + POSTER_DISSOLVE),
+            None
+        );
+        // A stale poster texture after the first frame is never drawn again:
+        // this is what a replay or a switch would otherwise flash.
+        assert_eq!(poster_alpha(true, None, now + Duration::from_secs(5)), None);
     }
 
     #[test]

@@ -1360,17 +1360,20 @@ impl State {
             frame.video_next = frames.b;
             frame.video_mix = frames.mix;
             frame.video_frame = frames.generation;
+            frame.video_time_ms = frames.a_time_ms;
+            frame.video_next_time_ms = frames.b_time_ms;
         }
         frame.video_alpha = 1.0;
-        if let Some(poster) = self.poster {
-            let fade = self.poster_started.map_or(0.0, |start| {
-                video::progress(now, start, video::POSTER_DISSOLVE)
-            });
-            if fade < 1.0 {
-                frame.poster = Some(poster);
-                frame.poster_alpha = 1.0 - fade;
-                frame.video_alpha = if frame.video.is_some() { fade } else { 0.0 };
-            }
+        if let Some(poster) = self.poster
+            && let Some(alpha) = video::poster_alpha(self.started_once, self.poster_started, now)
+        {
+            frame.poster = Some(poster);
+            frame.poster_alpha = alpha;
+            frame.video_alpha = if frame.video.is_some() {
+                1.0 - alpha
+            } else {
+                0.0
+            };
         }
         if let Some(start) = self.dip {
             frame.dip_alpha = video::dip_alpha(now.saturating_duration_since(start), self.dip_ms);
@@ -1842,6 +1845,8 @@ impl State {
                                 dip_alpha = format_args!("{:.3}", frame.dip_alpha),
                                 title_dip_alpha = format_args!("{:.3}", frame.title_dip_alpha),
                                 video_frame = frame.video_frame,
+                                video_time_ms = frame.video_time_ms.unwrap_or(-1),
+                                video_next_time_ms = frame.video_next_time_ms.unwrap_or(-1),
                                 "frame trace"
                             );
                         }

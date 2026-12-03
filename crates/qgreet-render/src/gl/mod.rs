@@ -1667,6 +1667,12 @@ pub(crate) struct Frame {
     /// recomputed when this changes (or the card moved), otherwise the previous
     /// blur is reused.
     pub video_frame: u64,
+    /// Playback position of `video` (the outgoing clip during a crossfade) in
+    /// milliseconds; `None` when unknown. Debug/trace only.
+    pub video_time_ms: Option<i64>,
+    /// Playback position of `video_next` in milliseconds; `None` outside a
+    /// crossfade. Debug/trace only.
+    pub video_next_time_ms: Option<i64>,
 }
 
 impl Frame {

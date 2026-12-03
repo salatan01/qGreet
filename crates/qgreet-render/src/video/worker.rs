@@ -22,7 +22,7 @@ use libmpv2::render::{
 };
 use libmpv2::{EndFileReason, Mpv, mpv_end_file_reason};
 
-use super::{STALL, VideoError, Wakeup, loop_file, mpv_log_is_debug};
+use super::{STALL, VideoError, Wakeup, mpv_log_is_debug, progress};
 use crate::audio::Audio;
 use crate::gl::{self, GlError, TextureRef, VideoFbo};
 
@@ -85,6 +85,9 @@ pub(super) struct Published {
     pub generation: u64,
     pub serial: u64,
     pub title: Option<String>,
+    /// Playback positions for `a` and `b` in milliseconds (debug trace).
+    pub time_ms: Option<i64>,
+    pub next_time_ms: Option<i64>,
 }
 
 pub(super) struct Shared {
@@ -117,7 +120,20 @@ struct Slot {
     has_frame: bool,
     serial: u64,
     path: String,
+    /// Total plays for this file in this serial (`0` = forever).
     loops: u32,
+    /// Plays completed before the current one.
+    plays_done: u32,
+    /// The file the supervisor wants after this one, used when the last play
+    /// of this file is about to end.
+    next: Option<String>,
+    /// mpv's reported duration, read once the file is actually playing.
+    duration: Option<f64>,
+    /// When the current play started; the position is derived from this clock
+    /// instead of polling mpv. Property calls on a paused preload can stop its
+    /// `frame-step` from producing the first fenced frame, so the only property
+    /// the worker reads while a slot plays is `duration`, once.
+    started_at: Option<Instant>,
     playing: bool,
     started: bool,
     ended: bool,
@@ -139,6 +155,24 @@ struct Slot {
 }
 
 impl Slot {
+    /// Whether one more play of the current file follows this one.
+    fn more_plays(&self) -> bool {
+        more_plays(self.loops, self.plays_done)
+    }
+
+    /// Position of the current play in ms, from the worker's own start clock.
+    /// A paused preload is held on the file's first frame; an unknown slot
+    /// reports `-1`.
+    fn time_pos_ms(&self, now: Instant) -> i64 {
+        if let Some(started_at) = self.started_at {
+            return now.saturating_duration_since(started_at).as_millis() as i64;
+        }
+        if self.has_frame && (self.paused || self.preloaded) {
+            return 0;
+        }
+        -1
+    }
+
     fn texture(&self) -> Option<TextureRef> {
         if !self.has_frame || self.failed {
             return None;
@@ -193,6 +227,8 @@ struct Worker {
     hwdec: String,
     last_published: Option<Instant>,
     last_watchdog: Instant,
+    last_pos_poll: Instant,
+    last_audio_push: Instant,
     max_service_ms: f64,
     slow_services: u64,
 }
@@ -244,8 +280,10 @@ impl Worker {
             if quit {
                 break;
             }
+            self.poll_playback(Instant::now());
             self.service_slots();
             self.poll_publishes();
+            self.maybe_repeat_boundary(Instant::now());
             self.maybe_crossfade(Instant::now());
             self.maybe_retire(Instant::now());
             self.watchdog(Instant::now());
@@ -398,6 +436,10 @@ impl Worker {
             serial: 0,
             path: String::new(),
             loops: 1,
+            plays_done: 0,
+            next: None,
+            duration: None,
+            started_at: None,
             playing: false,
             started: false,
             ended: false,
@@ -486,6 +528,10 @@ impl Worker {
             slot.path = path.clone();
             slot.serial = 0;
             slot.loops = loops;
+            slot.plays_done = 0;
+            slot.next = None;
+            slot.duration = None;
+            slot.started_at = None;
             slot.playing = true;
             slot.started = false;
             slot.ended = false;
@@ -493,7 +539,6 @@ impl Worker {
             slot.preloaded = false;
             slot.primed = true;
             slot.awaiting_serial = true;
-            set_loop_file(slot, loops);
             ignore_result(slot.mpv.set_property("pause", false));
             if let Err(error) = slot.mpv.command("loadfile", &[&path, "replace"]) {
                 tracing::warn!(%error, %path, "mpv rejected the primed file");
@@ -567,6 +612,10 @@ impl Worker {
             slot.path = path.clone();
             slot.serial = serial;
             slot.loops = loops;
+            slot.plays_done = 0;
+            slot.next = next.clone();
+            slot.duration = None;
+            slot.started_at = None;
             slot.playing = true;
             slot.started = false;
             slot.ended = false;
@@ -580,7 +629,6 @@ impl Worker {
             slot.pending_publish = false;
             slot.dims_dirty = true;
             slot.last_progress = Instant::now();
-            set_loop_file(slot, loops);
             ignore_result(slot.mpv.set_property("pause", false));
             if let Err(error) = slot.mpv.command("loadfile", &[&path, "replace"]) {
                 tracing::warn!(%error, %path, "mpv rejected the file");
@@ -598,18 +646,14 @@ impl Worker {
             self.incoming = Some(target);
             self.handover = true;
             self.crossfade = None;
-            self.queued_next = next.clone();
             tracing::info!(serial, %path, "video replacement waiting for its first frame");
         } else {
             self.active = Some(target);
             self.incoming = None;
             self.crossfade = None;
-            self.queued_next = next.clone();
             self.publish_title(Some(path));
         }
-        if let Some(next) = next {
-            self.preload(&next);
-        }
+        self.preload_upcoming(target);
     }
 
     fn adopt(&mut self, serial: u64, loops: u32, next: Option<String>) {
@@ -625,6 +669,7 @@ impl Worker {
         if let Some(slot) = self.slots.get_mut(index).and_then(Option::as_mut) {
             slot.serial = serial;
             slot.loops = loops;
+            slot.next = next.clone();
             slot.primed = false;
             slot.awaiting_serial = false;
             emit_started = slot.started || slot.has_frame;
@@ -632,7 +677,6 @@ impl Worker {
                 slot.failed = false;
                 "the preloaded video could not be played".to_owned()
             });
-            set_loop_file(slot, loops);
             title = Some(slot.path.clone());
             if was_incoming {
                 // A preloaded player is paused; it only produces frames once
@@ -640,6 +684,9 @@ impl Worker {
                 // incoming one has a fenced frame, so a change is never empty.
                 slot.paused = false;
                 ignore_result(slot.mpv.set_property("pause", false));
+                if slot.started_at.is_none() {
+                    slot.started_at = Some(Instant::now());
+                }
                 if slot.has_frame {
                     start_now = true;
                 } else if self.active.is_none() {
@@ -665,13 +712,10 @@ impl Worker {
         if start_now {
             self.start_crossfade(index, Instant::now());
         }
-        self.queued_next = next.clone();
         if emit_started {
             self.send(Event::Started(serial));
         }
-        if let Some(next) = next {
-            self.preload(&next);
-        }
+        self.preload_upcoming(index);
     }
 
     fn preload(&mut self, path: &str) {
@@ -679,7 +723,10 @@ impl Worker {
             return;
         }
         let Some(index) = self.free_slot() else {
-            tracing::debug!(%path, "no free slot to preload into");
+            // Both slots are busy (the outgoing slot is still fading). Keep the
+            // request; `maybe_retire` preloads it as soon as a slot frees up.
+            tracing::debug!(%path, "no free slot to preload into; queued");
+            self.queued_next = Some(path.to_owned());
             return;
         };
         let Some(slot) = self.slots.get_mut(index).and_then(Option::as_mut) else {
@@ -703,6 +750,11 @@ impl Worker {
         self.handover = false;
         slot.path = path.to_owned();
         slot.serial = 0;
+        slot.loops = 1;
+        slot.plays_done = 0;
+        slot.next = None;
+        slot.duration = None;
+        slot.started_at = None;
         slot.playing = true;
         slot.started = false;
         slot.ended = false;
@@ -722,6 +774,35 @@ impl Worker {
             tracing::warn!(%error, %path, "mpv rejected the preloaded file");
             slot.failed = true;
         }
+    }
+
+    /// Queue the next thing this slot will need: a repeat of the same file
+    /// while plays remain, otherwise the supervisor's `next` file.
+    fn preload_upcoming(&mut self, index: usize) {
+        let Some(slot) = self.slots.get(index).and_then(Option::as_ref) else {
+            return;
+        };
+        let target = if slot.more_plays() {
+            Some(slot.path.clone())
+        } else {
+            slot.next.clone()
+        };
+        let Some(target) = target.filter(|path| !path.is_empty()) else {
+            return;
+        };
+        self.ensure_preload(&target);
+    }
+
+    /// Preload `path` unless the reserved slot already holds it.
+    fn ensure_preload(&mut self, path: &str) {
+        let already = self
+            .incoming
+            .and_then(|index| self.slots.get(index).and_then(Option::as_ref))
+            .is_some_and(|slot| slot.path == path && (slot.preloaded || slot.has_frame));
+        if already || self.queued_next.as_deref() == Some(path) {
+            return;
+        }
+        self.preload(path);
     }
 
     fn free_slot(&self) -> Option<usize> {
@@ -807,6 +888,10 @@ impl Worker {
                 }
                 Ok(MpvEvent::PlaybackRestart) => {
                     slot.last_progress = now;
+                    if !slot.paused && slot.started_at.is_none() {
+                        // The play clock starts when mpv actually runs it.
+                        slot.started_at = Some(now);
+                    }
                     if slot.playing && !slot.started {
                         slot.started = true;
                         if slot.awaiting_serial {
@@ -860,6 +945,42 @@ impl Worker {
     }
 
     fn after_ended(&mut self, index: usize, serial: u64) {
+        // A repeat inside one serial is our own hand-over: the supervisor must
+        // not hear `ended` until every play of this file is done, or it would
+        // advance to the next file early.
+        let repeat = self
+            .slots
+            .get(index)
+            .and_then(Option::as_ref)
+            .is_some_and(Slot::more_plays);
+        if repeat {
+            if self.active == Some(index) && self.crossfade.is_none() {
+                let ready = self
+                    .incoming
+                    .and_then(|incoming| self.slots.get(incoming).and_then(Option::as_ref))
+                    .is_some_and(|slot| slot.has_frame);
+                if ready {
+                    if let Some(incoming) = self.incoming {
+                        tracing::info!("crossfading to the next play at end-of-file");
+                        self.start_crossfade(incoming, Instant::now());
+                    }
+                } else {
+                    // Duration was unknown (or the preload was late): keep the
+                    // last frame only until the replay's first frame is fenced,
+                    // then blend exactly like any other hand-over.
+                    let path = self
+                        .slots
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .map(|slot| slot.path.clone());
+                    if let Some(path) = path {
+                        self.ensure_preload(&path);
+                    }
+                    self.handover = true;
+                }
+            }
+            return;
+        }
         self.send(Event::Ended(serial));
         // The supervisor advances on `Ended`. If the next slot already has a
         // first frame, start the crossfade immediately instead of waiting for
@@ -871,6 +992,7 @@ impl Worker {
                 .get(incoming)
                 .and_then(Option::as_ref)
                 .is_some_and(|slot| slot.has_frame)
+            && self.crossfade.is_none()
         {
             tracing::info!("crossfading to the preloaded video at end-of-file");
             self.start_crossfade(incoming, Instant::now());
@@ -945,6 +1067,7 @@ impl Worker {
     }
 
     fn publish(&mut self) {
+        let now = Instant::now();
         let active = self
             .active
             .and_then(|index| self.slots.get(index).and_then(Option::as_ref));
@@ -961,9 +1084,13 @@ impl Worker {
                 .and_then(Slot::texture)
                 .or_else(|| active.and_then(Slot::texture));
             published.b = active.and_then(Slot::texture);
+            published.time_ms = outgoing.map(|slot| slot.time_pos_ms(now));
+            published.next_time_ms = active.map(|slot| slot.time_pos_ms(now));
         } else {
             published.a = active.and_then(Slot::texture);
             published.b = None;
+            published.time_ms = active.map(|slot| slot.time_pos_ms(now));
+            published.next_time_ms = None;
         }
         published.crossfade = self.crossfade;
         published.serial = active.map_or(0, |slot| slot.serial);
@@ -982,12 +1109,59 @@ impl Worker {
         if outgoing == incoming {
             return;
         }
+        // A repeat is the same file continuing: carry the play count and the
+        // supervisor's `next` into the new slot so the last play still hands
+        // over to the next file and `ended` is only sent once, after all plays.
+        let outgoing_state = self
+            .slots
+            .get(outgoing)
+            .and_then(Option::as_ref)
+            .map(|slot| {
+                (
+                    slot.path.clone(),
+                    slot.more_plays(),
+                    slot.loops,
+                    slot.plays_done,
+                    slot.serial,
+                    slot.next.clone(),
+                    slot.time_pos_ms(now),
+                )
+            });
+        let repeat = outgoing_state.as_ref().is_some_and(|(path, more, ..)| {
+            *more
+                && self
+                    .slots
+                    .get(incoming)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|slot| slot.path == *path)
+        });
+        if repeat
+            && let Some((_, _, loops, plays_done, serial, next, _)) = outgoing_state.as_ref()
+            && let Some(slot) = self.slots.get_mut(incoming).and_then(Option::as_mut)
+        {
+            slot.loops = *loops;
+            slot.plays_done = plays_done.saturating_add(1);
+            // The repeat belongs to the same supervisor serial; carrying it
+            // keeps `ended` correct when the last play of that serial ends.
+            slot.serial = *serial;
+            slot.next = next.clone();
+        }
+        let incoming_ms = self
+            .slots
+            .get(incoming)
+            .and_then(Option::as_ref)
+            .map_or(-1, |slot| slot.time_pos_ms(now));
         if let Some(slot) = self.slots.get_mut(outgoing).and_then(Option::as_mut) {
             ignore_result(slot.mpv.set_property("mute", true));
         }
         if let Some(slot) = self.slots.get_mut(incoming).and_then(Option::as_mut) {
             slot.preloaded = false;
             slot.paused = false;
+            if slot.started_at.is_none() {
+                // The replay (or hand-over) starts moving now, at its first
+                // frame; its position clock runs from here.
+                slot.started_at = Some(now);
+            }
             ignore_result(slot.mpv.set_property("pause", false));
             ignore_result(slot.mpv.set_property("mute", false));
         }
@@ -998,13 +1172,96 @@ impl Worker {
         self.active = Some(incoming);
         self.incoming = None;
         self.publish();
+        let outgoing_ms = outgoing_state.as_ref().map_or(-1, |(.., ms)| *ms);
         tracing::info!(
             incoming,
             outgoing,
-            "crossfade started ({} ms)",
+            repeat,
+            outgoing_ms,
+            incoming_ms,
+            "crossfade started ({} ms, equal-power audio)",
             CROSSFADE.as_millis()
         );
+        self.push_audio(now);
         self.send(Event::Frame);
+        // Queue the next preload now; the outgoing slot can only be reused
+        // after it retires.
+        self.preload_upcoming(incoming);
+    }
+
+    /// Read the playing file's duration once so the worker can start the
+    /// overlap before end-of-file instead of reacting to `END_FILE` after the
+    /// picture has stopped. The position itself comes from `started_at`, so no
+    /// other property is polled (a paused preload must be left alone).
+    fn poll_playback(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_pos_poll) < Duration::from_millis(10) {
+            return;
+        }
+        self.last_pos_poll = now;
+        for slot in self.slots.iter_mut().flatten() {
+            if !slot.playing || slot.preloaded || slot.paused || slot.duration.is_some() {
+                continue;
+            }
+            if let Ok(duration) = slot.mpv.get_property::<f64>("duration")
+                && duration.is_finite()
+                && duration > 0.0
+            {
+                slot.duration = Some(duration);
+            }
+        }
+    }
+
+    /// Start the next play or the next file `CROSSFADE` before the current
+    /// play ends, while both videos are still moving. If the duration is
+    /// unknown the end-of-file path in `after_ended` is the fallback.
+    fn maybe_repeat_boundary(&mut self, now: Instant) {
+        if self.crossfade.is_some() || self.handover {
+            return;
+        }
+        let Some(active) = self.active else {
+            return;
+        };
+        let Some(incoming) = self.incoming else {
+            return;
+        };
+        let Some(slot) = self.slots.get(active).and_then(Option::as_ref) else {
+            return;
+        };
+        if !slot.playing || slot.preloaded || slot.paused || slot.ended || slot.failed {
+            return;
+        }
+        let (Some(duration), Some(started_at)) = (slot.duration, slot.started_at) else {
+            return;
+        };
+        let position = now.saturating_duration_since(started_at).as_secs_f64();
+        let remaining = duration - position;
+        if remaining > CROSSFADE.as_secs_f64() + 0.005 {
+            return;
+        }
+        let repeat = slot.more_plays()
+            && slot.path
+                == self
+                    .slots
+                    .get(incoming)
+                    .and_then(Option::as_ref)
+                    .map_or("", |incoming| incoming.path.as_str());
+        let Some(incoming_slot) = self.slots.get(incoming).and_then(Option::as_ref) else {
+            return;
+        };
+        if !incoming_slot.has_frame {
+            return;
+        }
+        tracing::info!(
+            active,
+            incoming,
+            remaining_ms = (remaining.max(0.0) * 1000.0) as i64,
+            plays_done = slot.plays_done,
+            loops = slot.loops,
+            repeat,
+            incoming_ms = incoming_slot.time_pos_ms(now),
+            "video boundary: crossfade at duration - overlap"
+        );
+        self.start_crossfade(incoming, now);
     }
 
     fn maybe_crossfade(&mut self, now: Instant) {
@@ -1047,6 +1304,7 @@ impl Worker {
             slot.path.clear();
         }
         self.publish();
+        self.push_audio(now);
         if let Some(next) = self.queued_next.take() {
             self.preload(&next);
         }
@@ -1091,12 +1349,21 @@ impl Worker {
             }
         }
         self.audio.set_enabled(enabled, now);
+        tracing::info!(enabled, "audio gate applied (400 ms ramp)");
         self.push_audio(now);
     }
 
     fn tick_audio(&mut self, now: Instant) {
         if let Some(volume) = self.audio.tick(now) {
-            self.push_audio_at(volume);
+            self.push_audio_at(volume, now);
+        }
+        // While the picture crossfades, both players run. Step their gains
+        // along the equal-power curve often enough to be smooth.
+        if self.crossfade.is_some()
+            && now.saturating_duration_since(self.last_audio_push) >= Duration::from_millis(10)
+        {
+            let volume = self.audio.volume_at(now);
+            self.push_audio_at(volume, now);
         }
         if self.audio.is_muted() && !self.audio_allowed {
             self.set_ao("null");
@@ -1105,17 +1372,32 @@ impl Worker {
 
     fn push_audio(&mut self, now: Instant) {
         let volume = self.audio.volume_at(now);
-        self.push_audio_at(volume);
+        self.push_audio_at(volume, now);
     }
 
-    fn push_audio_at(&mut self, volume: f32) {
+    fn push_audio_at(&mut self, volume: f32, now: Instant) {
+        self.last_audio_push = now;
         let mute = self.audio.is_muted();
-        for slot in self.slots.iter_mut().flatten() {
-            ignore_result(slot.mpv.set_property("volume", f64::from(volume)));
-            ignore_result(
-                slot.mpv
-                    .set_property("mute", mute || slot.preloaded || slot.paused),
-            );
+        let gains = self.crossfade.map(|start| {
+            let mix = progress(now, start, CROSSFADE);
+            crossfade_gains(mix)
+        });
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            let Some(slot) = slot.as_mut() else {
+                continue;
+            };
+            let gain = match gains {
+                Some((_, incoming)) if self.active == Some(index) => incoming,
+                Some((outgoing, _)) if self.retire_slot == Some(index) => outgoing,
+                Some(_) => 0.0,
+                None if self.active == Some(index) => 1.0,
+                None => 0.0,
+            };
+            ignore_result(slot.mpv.set_property("volume", f64::from(volume * gain)));
+            ignore_result(slot.mpv.set_property(
+                "mute",
+                mute || slot.preloaded || slot.paused || !slot.playing || gain <= 0.0,
+            ));
         }
     }
 
@@ -1132,21 +1414,32 @@ impl Worker {
     }
 }
 
-fn set_loop_file(slot: &mut Slot, loops: u32) {
-    let value = loop_file(loops);
-    if let Err(error) = slot.mpv.set_property("loop-file", value) {
-        tracing::debug!(%error, "mpv rejected loop-file");
-    }
+/// `loops` counts total plays (`0` = forever); `plays_done` counts the plays
+/// already finished before the current one.
+fn more_plays(loops: u32, plays_done: u32) -> bool {
+    loops == 0 || plays_done.saturating_add(1) < loops
+}
+
+/// Equal-power crossfade gains `(outgoing, incoming)` at `mix` in `[0, 1]`.
+/// `out^2 + in^2 == 1`, so the summed power never dips or doubles at the seam.
+fn crossfade_gains(mix: f32) -> (f32, f32) {
+    let theta = mix.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
+    (theta.cos(), theta.sin())
 }
 
 fn end_file(slot: &mut Slot, reason: EndFileReason) -> Option<End> {
     match reason {
         mpv_end_file_reason::Eof => {
             if slot.playing && slot.started && !slot.ended {
+                let repeat = slot.more_plays();
                 slot.ended = true;
                 slot.playing = false;
                 slot.started = false;
-                tracing::info!(serial = slot.serial, "video ended");
+                if repeat {
+                    tracing::debug!(serial = slot.serial, "one play ended; a repeat follows");
+                } else {
+                    tracing::info!(serial = slot.serial, "video ended");
+                }
                 Some(End::Ended(slot.serial))
             } else {
                 None
@@ -1346,6 +1639,8 @@ pub(super) fn spawn(
                 hwdec: "auto-safe".to_owned(),
                 last_published: None,
                 last_watchdog: Instant::now(),
+                last_pos_poll: Instant::now(),
+                last_audio_push: Instant::now(),
                 max_service_ms: 0.0,
                 slow_services: 0,
             };
@@ -1368,4 +1663,43 @@ pub(super) fn spawn(
             }
         })?;
     Ok((command_tx, handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{crossfade_gains, more_plays};
+
+    #[test]
+    fn plays_remaining_matches_the_playback_setting() {
+        // One play: never repeat.
+        assert!(!more_plays(1, 0));
+        // Two plays: repeat once, then stop.
+        assert!(more_plays(2, 0));
+        assert!(!more_plays(2, 1));
+        // Three plays: repeat twice.
+        assert!(more_plays(3, 0));
+        assert!(more_plays(3, 1));
+        assert!(!more_plays(3, 2));
+        // Zero loops means forever.
+        assert!(more_plays(0, 0));
+        assert!(more_plays(0, u32::MAX - 1));
+    }
+
+    #[test]
+    fn the_audio_crossfade_is_equal_power_and_has_no_click_at_either_end() {
+        let (out, into) = crossfade_gains(0.0);
+        assert!((out - 1.0).abs() < 1e-6, "outgoing at 0 was {out}");
+        assert!(into.abs() < 1e-6, "incoming at 0 was {into}");
+
+        let (out, into) = crossfade_gains(1.0);
+        assert!(out.abs() < 1e-6, "outgoing at 1 was {out}");
+        assert!((into - 1.0).abs() < 1e-6, "incoming at 1 was {into}");
+
+        for step in 0..=100 {
+            let mix = step as f32 / 100.0;
+            let (out, into) = crossfade_gains(mix);
+            let power = out * out + into * into;
+            assert!((power - 1.0).abs() < 1e-4, "power at {mix} was {power}");
+        }
+    }
 }
