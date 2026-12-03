@@ -69,7 +69,8 @@ pub(crate) fn ellipsize_title(
 /// `entrance_progress` is elapsed entrance time over `ENTRANCE_SECONDS` (it keeps
 /// growing past 1 once the entrance ends). The title fades in over
 /// [`theme::TITLE_FADE_FRACTION`] entrance-lengths after that, and fades out/in
-/// with the video dip (`dip_alpha` is the triangle peaking at 1). The card's
+/// on a video change (`dip_alpha` is the triangle peaking at 1; a replacement
+/// feeds a title-only fade so its texture swap stays invisible). The card's
 /// visual opacity carries drag and unlock.
 pub(crate) fn title_opacity(
     visual: Visual,

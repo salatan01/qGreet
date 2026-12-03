@@ -1658,8 +1658,11 @@ pub(crate) struct Frame {
     pub video_alpha: f32,
     /// Opacity of `video_next` over `video` in `[0, 1]`.
     pub video_mix: f32,
-    /// Gradient drawn over the video (the 350 ms dip on a video change).
+    /// Gradient drawn over the video (the 350 ms entrance dip).
     pub dip_alpha: f32,
+    /// Dip-only fade for the title: a replacement crossfades the video and
+    /// fades the title out/in so its texture swap stays invisible.
+    pub title_dip_alpha: f32,
     /// Monotonic count of video frames rendered so far; the glass blur is only
     /// recomputed when this changes (or the card moved), otherwise the previous
     /// blur is reused.

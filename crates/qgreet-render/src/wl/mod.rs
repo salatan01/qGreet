@@ -385,8 +385,11 @@ pub(crate) struct State {
     poster: Option<TextureRef>,
     /// When the first live video started; drives the 150 ms poster dissolve.
     poster_started: Option<Instant>,
-    /// When the current video change started; drives the 350 ms dip.
+    /// When the current video change started; drives the 350 ms entrance dip.
     dip: Option<Instant>,
+    /// When a replacement's title fade started; the video crossfades, but the
+    /// title still fades out over the dip so its texture swap stays invisible.
+    title_dip: Option<Instant>,
     dip_ms: Duration,
     /// When the old title may be replaced at the dip midpoint. `None` once the
     /// swap has happened (or when there is no replacement to show).
@@ -646,6 +649,7 @@ impl Client {
             poster,
             poster_started: None,
             dip: None,
+            title_dip: None,
             dip_ms: Duration::from_millis(350),
             title_swap: None,
             monitors: Monitors::All,
@@ -1084,6 +1088,10 @@ impl State {
                 // frame (`docs/ARCHITECTURE.md` 5c).
                 if !replacement {
                     self.dip = Some(now);
+                } else if !self.dip_ms.is_zero() {
+                    // The video crossfades, but the title's texture is swapped
+                    // at `dip_ms / 2`; fade the old one out around that point.
+                    self.title_dip = Some(now);
                 }
                 self.update_title(path, replacement, now);
             }
@@ -1266,7 +1274,7 @@ impl State {
                 redraw = true;
             }
         }
-        if self.poster_started.is_some() || self.dip.is_some() {
+        if self.poster_started.is_some() || self.dip.is_some() || self.title_dip.is_some() {
             redraw = true;
         }
         if card_visible {
@@ -1292,6 +1300,12 @@ impl State {
             .is_some_and(|start| now.saturating_duration_since(start) >= self.dip_ms)
         {
             self.dip = None;
+        }
+        if self
+            .title_dip
+            .is_some_and(|start| now.saturating_duration_since(start) >= self.dip_ms)
+        {
+            self.title_dip = None;
         }
         if self
             .poster_started
@@ -1360,6 +1374,10 @@ impl State {
         }
         if let Some(start) = self.dip {
             frame.dip_alpha = video::dip_alpha(now.saturating_duration_since(start), self.dip_ms);
+        }
+        if let Some(start) = self.title_dip.or(self.dip) {
+            frame.title_dip_alpha =
+                video::dip_alpha(now.saturating_duration_since(start), self.dip_ms);
         }
         frame
     }
@@ -1708,7 +1726,7 @@ impl State {
             let opacity = crate::ui::title::title_opacity(
                 visual,
                 self.animation.entrance_progress(animation_now),
-                frame.dip_alpha,
+                frame.title_dip_alpha,
                 has_video,
                 self.card.show_title(),
             );
@@ -1822,6 +1840,7 @@ impl State {
                                 video_mix = format_args!("{:.3}", frame.video_mix),
                                 video_alpha = format_args!("{:.3}", frame.video_alpha),
                                 dip_alpha = format_args!("{:.3}", frame.dip_alpha),
+                                title_dip_alpha = format_args!("{:.3}", frame.title_dip_alpha),
                                 video_frame = frame.video_frame,
                                 "frame trace"
                             );
