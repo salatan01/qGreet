@@ -55,6 +55,12 @@ playback-check: fixtures
 playback-quality: fixtures
     cargo build -q -p qgreetd -p qgreet-render
     tests/playback-quality.sh
+# startup present pacing: no frame over two frame intervals after the first, in
+# standalone and supervised layer-shell runs, with and without video, on the
+# real GPU (headless compositor)
+startup-freeze: fixtures
+    cargo build -q -p qgreetd -p qgreet-render
+    tests/startup-freeze.sh
 # run the whole thing (supervisor + renderer) windowed on the CURRENT desktop, volume untouched
 dev: fixtures
     cargo run -q -p qgreetd -- --windowed

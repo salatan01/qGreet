@@ -391,6 +391,11 @@ pub(crate) struct State {
     /// title still fades out over the dip so its texture swap stays invisible.
     title_dip: Option<Instant>,
     dip_ms: Duration,
+    /// The physical size the card text was last prewarmed at (device pixels). A
+    /// pane hidden before the entrance prewarms at the size the compositor
+    /// actually gave it, so the first visible card frame does not rasterise
+    /// every text run mid-animation.
+    card_prewarmed: Option<(u32, u32)>,
     /// When the old title may be replaced at the dip midpoint. `None` once the
     /// swap has happened (or when there is no replacement to show).
     title_swap: Option<Instant>,
@@ -651,6 +656,7 @@ impl Client {
             dip: None,
             title_dip: None,
             dip_ms: Duration::from_millis(350),
+            card_prewarmed: None,
             title_swap: None,
             monitors: Monitors::All,
             reconcile: false,
@@ -1228,18 +1234,18 @@ impl State {
         // The chevron bobs forever, so a visible card is always an animation:
         // every frame callback draws, whether or not the video produced a frame.
         let card_visible = !self.animation.is_hidden(animation_now);
-        // While the card is visible the frame callback is the only draw clock
-        // (see `CompositorHandler::frame`): a second, tick-driven draw would
-        // race it and miss every other vblank. The tick draws when the card is
-        // hidden (video only), as a fallback when the callback chain stalls,
-        // and whenever no pane has a callback armed (a hidden phase skipped the
-        // draw and would otherwise leave the chain dead until the timeout).
+        // The frame callback is the only draw clock while its chain is armed and
+        // fresh (see `CompositorHandler::frame`); a second, tick-driven draw
+        // would race it and miss every other vblank. The tick draws when the
+        // chain has stalled, and whenever no pane has a callback armed (setup,
+        // or a callback skipped by a hidden phase), so a hidden card can never
+        // leave the surface with no frames and the chain dead.
         let stalled = self
             .panes
             .iter()
             .any(|pane| now.saturating_duration_since(pane.last_present) >= CALLBACK_STALL);
         let armed = self.panes.iter().any(|pane| pane.callback_armed);
-        let callback_drives = card_visible && !stalled && armed;
+        let callback_drives = !stalled && armed;
 
         // mpv is serviced where the frame clock is: after the present inside
         // the frame callback. Only when that clock is idle (hidden card, a
@@ -1656,6 +1662,7 @@ impl State {
         };
         self.card
             .prepare(gl, physical, scale, chrono::Local::now(), 0.0);
+        self.card_prewarmed = Some(physical);
         tracing::info!(
             scale,
             width = physical.0,
@@ -1735,6 +1742,18 @@ impl State {
             );
             self.card
                 .add_title(&mut scene, gl, physical, render_scale, opacity);
+        } else if !self.dev_no_ui && self.card_prewarmed != Some(physical) {
+            // The card is hidden (waiting for the first video frame). Upload its
+            // text at the size the compositor actually gave us, so the first
+            // visible entrance frame does not pay for every glyph run. Without
+            // this, a pane whose configure size differs from the startup
+            // fallback (the dev `--windowed` window is tiled by the compositor)
+            // rasterises all runs mid-entrance, a one-frame hitch.
+            if let Some(gl) = self.gl.as_mut() {
+                self.card
+                    .prepare(gl, physical, render_scale, chrono::Local::now(), 0.0);
+                self.card_prewarmed = Some(physical);
+            }
         }
         let scene = if hidden { None } else { Some(&scene) };
         if self.card.take_clock_rasterised() {
@@ -2087,26 +2106,29 @@ impl CompositorHandler for State {
         // Draw now, in the callback: a draw deferred to the next 16 ms tick
         // lands one vblank late and presents every other refresh. The tick
         // still handles video frames and state changes.
+        //
+        // The draw is unconditional, hidden card included: `draw_pane` paints
+        // the gradient (and the video alone) before the entrance, and skipping
+        // it would leave the frame-callback chain disarmed until the entrance
+        // deadline, i.e. the 1.6 s startup stall (`docs/DECISIONS.md`).
         let animation_now = self.animation_now();
         self.animation.update(animation_now);
-        if !self.animation.is_hidden(animation_now) {
-            let now = Instant::now();
-            self.maybe_swap_title(now);
-            let mut reasons = Reasons::ANIMATION;
-            if std::mem::take(&mut self.pending_input) {
-                reasons |= Reasons::INPUT;
-            }
-            if std::mem::take(&mut self.video_due) {
-                reasons |= Reasons::VIDEO;
-            }
-            self.redraw_panes(now, animation_now, reasons);
-            self.stats.tick(now);
-            // Prepare the next video frame only after this one is presented:
-            // mpv's render then never sits between a callback and its draw,
-            // where it would delay the commit by however long it blocks.
-            if self.service_video(Instant::now()).0 {
-                self.video_due = true;
-            }
+        let now = Instant::now();
+        self.maybe_swap_title(now);
+        let mut reasons = Reasons::ANIMATION;
+        if std::mem::take(&mut self.pending_input) {
+            reasons |= Reasons::INPUT;
+        }
+        if std::mem::take(&mut self.video_due) {
+            reasons |= Reasons::VIDEO;
+        }
+        self.redraw_panes(now, animation_now, reasons);
+        self.stats.tick(now);
+        // Prepare the next video frame only after this one is presented:
+        // mpv's render then never sits between a callback and its draw,
+        // where it would delay the commit by however long it blocks.
+        if self.service_video(Instant::now()).0 {
+            self.video_due = true;
         }
         self.mark_first_frame();
     }

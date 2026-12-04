@@ -76,6 +76,17 @@ eventfd that the video worker signals, and timers (clock tick, heartbeat). It re
 only when something changed (new video frame, running crossfade/animation, new text),
 driven by `wl_surface.frame` callbacks.
 
+**Pacing and the hidden card**: the callback chain must never go idle while the surface is
+mapped, even when the card is invisible (before the entrance, while waiting for the first
+video frame, or when `--no-ui`). `frame()` therefore draws on *every* callback — a hidden
+card paints the gradient (and the video alone) — and `tick()` re-arms the callback whenever
+none is armed, hidden or not. Skipping the draw while hidden left the chain disarmed until
+`ENTRANCE_DEADLINE_SECONDS` (1.6 s), i.e. a ~1.1 s startup stall. While the card is still
+hidden the first configure also prewarms the text runs at the surface's real physical size,
+so the first visible entrance frame does not rasterise every run mid-animation. The bound
+is the display interval derived from the logged callback spacing, not a constant
+(`tests/startup-freeze.sh`). **[call]**
+
 **Windows**: one `zwlr_layer_surface_v1` per selected monitor, layer `overlay`, anchored to
 all edges, exclusive zone -1, keyboard interactivity `exclusive`, namespace `qgreet`.
 `--windowed` (dev) creates a normal `xdg_toplevel` instead and never grabs the keyboard.
