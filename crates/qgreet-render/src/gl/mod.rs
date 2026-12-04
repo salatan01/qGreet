@@ -5,6 +5,7 @@
 //! M3 only clears to the dark gradient; video and the glass card arrive in M4/M5.
 
 use std::num::NonZeroU32;
+use std::time::Instant;
 
 use crate::ui::theme;
 use glow::HasContext;
@@ -18,6 +19,9 @@ use glutin::surface::{
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
+
+mod timer;
+use timer::{GpuTimers, Stage};
 
 /// Which GL flavour the driver accepted; selects the shader header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,6 +272,16 @@ impl Gl {
         let glass_uniforms = unsafe { GlassUniforms::load(&gl, glass_program) };
         // SAFETY: as above.
         let blur_uniforms = unsafe { BlurUniforms::load(&gl, blur_program) };
+        // Dev/evidence only: per-stage GL timer queries (`QGREET_GPU_TIMERS=1`).
+        let gpu_timers = if std::env::var("QGREET_GPU_TIMERS").as_deref() == Ok("1") {
+            let timers = GpuTimers::new(&gl);
+            if timers.is_none() {
+                tracing::warn!("GPU timer queries are not available on this driver");
+            }
+            timers
+        } else {
+            None
+        };
         let not_current = current.make_not_current()?;
 
         Ok(SurfaceGl {
@@ -292,6 +306,7 @@ impl Gl {
             glass: None,
             blur_key: None,
             blur_counts: BlurCounts::default(),
+            gpu_timers,
             glass_failed: false,
             alpha_check,
             alpha_frames: 0,
@@ -1630,6 +1645,9 @@ pub(crate) struct SurfaceGl {
     /// How many frames recomputed the blur chain vs reused it (evidence for the
     /// frame stats).
     blur_counts: BlurCounts,
+    /// Dev/evidence only: per-stage GL timer queries; `None` unless
+    /// `QGREET_GPU_TIMERS=1` and the driver supports them.
+    gpu_timers: Option<GpuTimers>,
     /// A failed allocation is logged once and the tint fallback is used from
     /// then on: a blur problem must never take the greeter down.
     glass_failed: bool,
@@ -1707,6 +1725,24 @@ impl SurfaceGl {
         self.blur_counts
     }
 
+    /// The per-stage GPU times completed since the last call, as
+    /// `[video, glass, ui, swap]` milliseconds; `None` when timers are off.
+    pub(crate) fn take_gpu_times(&mut self) -> Option<[Option<f64>; 4]> {
+        self.gpu_timers.as_mut().map(GpuTimers::take)
+    }
+
+    fn gpu_begin(&mut self, stage: Stage) {
+        if let Some(timers) = self.gpu_timers.as_mut() {
+            timers.begin(&self.gl, stage);
+        }
+    }
+
+    fn gpu_end(&mut self, stage: Stage) {
+        if let Some(timers) = self.gpu_timers.as_mut() {
+            timers.end(&self.gl, stage);
+        }
+    }
+
     /// Resize the EGL window; the compositor sends the authoritative size.
     pub(crate) fn resize(&mut self, width: u32, height: u32) -> Result<(), GlError> {
         let (width, height) = nonzero_size(width, height)?;
@@ -1725,7 +1761,11 @@ impl SurfaceGl {
         let context = self.context.take().ok_or(GlError::ContextLost)?;
         let current = context.make_current(&self.surface)?;
         self.draw_current(frame, scene);
+        let swap_started = Instant::now();
         let swapped = self.surface.swap_buffers(&current).map_err(GlError::Egl);
+        if let Some(timers) = self.gpu_timers.as_mut() {
+            timers.set_swap(swap_started.elapsed());
+        }
         let not_current = current.make_not_current()?;
         self.context = Some(not_current);
         swapped
@@ -1751,6 +1791,7 @@ impl SurfaceGl {
                 .blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             self.gl.bind_vertex_array(Some(self.vao));
 
+            self.gpu_begin(Stage::Video);
             self.draw_gradient(1.0);
             if let Some(poster) = frame.poster
                 && frame.poster_alpha > 0.0
@@ -1774,11 +1815,15 @@ impl SurfaceGl {
                 // video, so a hard cut at the midpoint is never visible.
                 self.draw_gradient(frame.dip_alpha);
             }
+            self.gpu_end(Stage::Video);
             if let Some(scene) = scene {
+                self.gpu_begin(Stage::UiBefore);
                 if let Some(shadow) = &scene.shadow {
                     self.draw_shape(shadow, viewport);
                 }
+                self.gpu_end(Stage::UiBefore);
                 if let Some(glass) = &scene.glass {
+                    self.gpu_begin(Stage::Glass);
                     let blurred =
                         frame
                             .video
@@ -1789,12 +1834,15 @@ impl SurfaceGl {
                     if !blurred {
                         self.draw_shape(&glass.fallback(), viewport);
                     }
+                    self.gpu_end(Stage::Glass);
                 }
+                self.gpu_begin(Stage::UiAfter);
                 for shape in &scene.shapes {
                     self.draw_shape(shape, viewport);
                 }
                 self.draw_texts(&scene.texts, viewport);
                 self.draw_texts(&scene.titles, viewport);
+                self.gpu_end(Stage::UiAfter);
             }
 
             self.check_alpha(scene);

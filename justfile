@@ -61,6 +61,11 @@ playback-quality: fixtures
 startup-freeze: fixtures
     cargo build -q -p qgreetd -p qgreet-render
     tests/startup-freeze.sh
+# output-scale matrix (layer-shell, real GPU): scales 1.0/1.25/1.5/2.0 at
+# 1920x1080 and 2560x1440, a mid-run scale change and two mixed-scale outputs
+scale-check: fixtures
+    cargo build -q -p qgreet-render
+    tests/scale-check.sh
 # run the whole thing (supervisor + renderer) windowed on the CURRENT desktop, volume untouched
 dev: fixtures
     cargo run -q -p qgreetd -- --windowed
@@ -69,6 +74,19 @@ dev: fixtures
 dev-real:
     @mkdir -p "$PWD/.dev/cache"
     QGREET_CONFIG="$PWD/dev/config.real.json" QGREET_FRAME_STATS=1 XDG_CACHE_HOME="$PWD/.dev/cache" just dev
+# same as dev-real with the card/UI off: measures the video path alone (the
+# `frame stats` and `gpu stage stats` lines show what the UI adds per frame).
+# It runs the standalone renderer because the supervisor always shows the UI
+# (the `--no-ui` flag is ignored under IPC). Plays the first clip in
+# ~/qSets/qGreet; set QGREET_VIDEO to pick another.
+dev-real-noui:
+    @mkdir -p "$PWD/.dev/cache"
+    @clip="$${QGREET_VIDEO:-$$(ls "$$HOME/qSets/qGreet"/*.mp4 2>/dev/null | head -1)}"; \
+    [ -n "$$clip" ] || { echo "no videos in ~/qSets/qGreet (set QGREET_VIDEO)" >&2; exit 1; }; \
+    echo "no-UI playback: $$clip"; \
+    QGREET_CONFIG="$PWD/dev/config.real.json" QGREET_FRAME_STATS=1 QGREET_GPU_TIMERS=1 \
+    XDG_STATE_HOME="$PWD/.dev/state" XDG_CACHE_HOME="$PWD/.dev/cache" \
+    cargo run -q -p qgreet-render -- --windowed --video "$$clip" --loops 0 --no-ui --cache-dir "$PWD/.dev/cache"
 # WARNING: this deliberately creates a real overlay on the current session. The 45 s config
 # lifetime is backed by an outer 50 s timeout; never remove either safety limit.
 dev-overlay:

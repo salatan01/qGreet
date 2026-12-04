@@ -61,31 +61,65 @@ assert_le() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 <= b + 0) }' || fail
 assert_ge() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 >= b + 0) }' || fail "$3 (got $1, want >= $2)"; }
 
 # ---------------------------------------------------------------------------
-echo "== A. sharpness: qGreet --no-ui vs plain mpv at 1920x1080"
+echo "== A. sharpness: qGreet --no-ui vs plain mpv at the physical 1920x1080"
 
-# A single lossless frame with hard detail (testsrc2), looped. Lossless so the
-# two players decode bit-identical pixels and the comparison measures the
-# render path, not the codec.
-ffmpeg -v error -y -f lavfi -i "testsrc2=size=1920x1080:rate=30" -frames:v 1 "$work/frame.png"
-ffmpeg -v error -y -loop 1 -i "$work/frame.png" -t 3 -r 30 \
+# The real GPU is required: libplacebo (gpu-next) falls back to a black frame
+# or times out on llvmpipe, and hardware dithering is part of the comparison.
+gpu_flag=()
+hwdec="no"
+if [ -e /dev/dri/renderD128 ]; then
+  gpu_flag=(--gpu)
+  hwdec="vaapi"
+  echo "  renderer: GPU (/dev/dri/renderD128), hwdec=vaapi"
+else
+  echo "  renderer: llvmpipe, hwdec=no (the gpu-next comparison is informational)"
+fi
+
+# A single lossless frame with hard detail, looped: the two players then decode
+# bit-identical pixels and the comparison measures the render path, not the
+# codec. When the owner's real 1080p60 clip is present, the frame is taken from
+# it (real detail at the real output size, not a synthetic pattern); otherwise
+# testsrc2 is the fallback.
+heavy="${QGREET_HEAVY_CLIP:-$HOME/qSets/qGreet/shinano_sway.mp4}"
+real_frame=0
+if [ -f "$heavy" ]; then
+  ffmpeg -v error -y -ss 7 -i "$heavy" -frames:v 1 "$work/frame.png" 2>/dev/null || true
+  if [ -s "$work/frame.png" ]; then
+    real_frame=1
+    echo "  source: a real frame at t=7 s of $(basename "$heavy")"
+  fi
+fi
+if [ "$real_frame" -eq 0 ]; then
+  ffmpeg -v error -y -f lavfi -i "testsrc2=size=1920x1080:rate=30" -frames:v 1 "$work/frame.png"
+  echo "  source: synthetic testsrc2 (no heavy clip at $heavy)"
+fi
+ffmpeg -v error -y -loop 1 -i "$work/frame.png" -t 3 -r 60 \
   -c:v libx264 -preset veryfast -qp 0 -pix_fmt yuv420p "$work/still.mp4"
 
 export QGREET_QUALITY_WORK="$work"
-timeout 90s scripts/headless.sh --size 1920x1080 --after 0 -- bash -c '
+timeout 90s scripts/headless.sh "${gpu_flag[@]}" --size 1920x1080 --after 0 -- bash -c '
   set -euo pipefail
   work="$QGREET_QUALITY_WORK"
   target/debug/qgreet-render --windowed --video "$work/still.mp4" --loops 100 --no-ui \
     > "$work/qgreet.log" 2>&1 &
   p=$!; sleep 8; grim "$work/qgreet.png"; kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true
+  # The mpv render API path (the renderer qGreet can use): --vo=gpu.
   mpv --no-config --vo=gpu --gpu-context=wayland --gpu-api=opengl --hwdec=no --ao=null \
     --loop-file=inf --really-quiet "$work/still.mp4" > "$work/mpv.log" 2>&1 &
   p=$!; sleep 8; grim "$work/mpv.png"; kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true
+  # Plain mpv 0.42 default: --vo=gpu-next (libplacebo). qGreet cannot use it
+  # through the render API; this measures the divergence that remains.
+  mpv --no-config --vo=gpu-next --gpu-context=wayland --gpu-api=opengl --hwdec=no --ao=null \
+    --loop-file=inf --really-quiet "$work/still.mp4" > "$work/mpv-next.log" 2>&1 &
+  p=$!; sleep 8; grim "$work/mpv-next.png"; kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true
 ' || fail "the sharpness capture run failed"
 
 qsize="$(magick identify -format '%wx%h' "$work/qgreet.png")"
 msize="$(magick identify -format '%wx%h' "$work/mpv.png")"
+nsize="$(magick identify -format '%wx%h' "$work/mpv-next.png")"
 [ "$qsize" = "1920x1080" ] || fail "qGreet capture is $qsize, expected 1920x1080"
 [ "$msize" = "1920x1080" ] || fail "mpv capture is $msize, expected 1920x1080"
+[ "$nsize" = "1920x1080" ] || fail "mpv --vo=gpu-next capture is $nsize, expected 1920x1080"
 
 # The worker must have sized the FBO to the video, not the fallback.
 grep -q "FBO pair created width=1920 height=1080" "$work/qgreet.log" ||
@@ -95,26 +129,33 @@ if grep -q "FBO pair created width=1280 height=720" "$work/qgreet.log"; then
 fi
 
 # `compare` exits non-zero whenever the images differ, which is always here.
-rmse="$(magick compare -metric RMSE "$work/qgreet.png" "$work/mpv.png" null: 2>&1 || true)"
-rmse="$(echo "$rmse" | sed -E 's/.*\(([0-9.]+)\).*/\1/')"
+rmse_between() { # a b
+  local out
+  out="$(magick compare -metric RMSE "$1" "$2" null: 2>&1 || true)"
+  echo "$out" | sed -E 's/.*\(([0-9.]+)\).*/\1/'
+}
+rmse="$(rmse_between "$work/qgreet.png" "$work/mpv.png")"
+rmse_next="$(rmse_between "$work/qgreet.png" "$work/mpv-next.png")"
+rmse_vo="$(rmse_between "$work/mpv.png" "$work/mpv-next.png")"
 [ -n "$rmse" ] || fail "could not measure the RMSE"
-echo "  qGreet vs mpv RMSE = $rmse (normalised; measured regression at a 720p FBO is ~0.016)"
-assert_le "$rmse" 0.012 "qGreet's rendered frame differs from plain mpv"
-echo "PASS: qGreet renders the native-size frame as sharply as plain mpv (RMSE $rmse <= 0.012)"
+if [ "$real_frame" -eq 1 ]; then
+  # Measured on the reference GPU with a real frame: 0.0012 vs --vo=gpu.
+  strict=0.004
+else
+  strict=0.012
+fi
+echo "  qGreet vs mpv --vo=gpu      RMSE = $rmse (bound $strict)"
+echo "  qGreet vs mpv --vo=gpu-next RMSE = $rmse_next"
+echo "  mpv --vo=gpu vs --vo=gpu-next RMSE = $rmse_vo (the VOs' own divergence)"
+assert_le "$rmse" "$strict" "qGreet's rendered frame differs from plain mpv --vo=gpu"
+# qGreet must add no divergence of its own beyond the two VOs' difference.
+assert_le "$rmse_next" "$(awk -v a="$rmse_vo" 'BEGIN { printf "%.6f", a + 0.0015 }')" \
+  "qGreet diverges from plain mpv's default (--vo=gpu-next) more than --vo=gpu does"
+echo "PASS: qGreet renders the real 1080p frame as sharply as plain mpv (RMSE $rmse <= $strict)"
 
 # ---------------------------------------------------------------------------
 echo
 echo "== B. continuity: 24/30/60 fps on the real GPU when present"
-
-gpu_flag=()
-hwdec="no"
-if [ -e /dev/dri/renderD128 ]; then
-  gpu_flag=(--gpu)
-  hwdec="vaapi"
-  echo "  renderer: GPU (/dev/dri/renderD128), hwdec=vaapi"
-else
-  echo "  renderer: llvmpipe, hwdec=no"
-fi
 
 run_clip() { # fps dir log
   local fps=$1 dir=$2 log=$3
@@ -265,7 +306,7 @@ for fps in 24 30 60; do
         }
       }
     }
-    END { printf "%.2f %s %.2f %.2f", worst + 0, who, ho + 0, gl + 0 }
+    END { if (who == "") who = "-"; printf "%.2f %s %.2f %.2f", worst + 0, who, ho + 0, gl + 0 }
   ' "$log")"
   worst_ms="$(echo "$stage_stats" | awk '{print $1}')"
   worst_who="$(echo "$stage_stats" | awk '{print $2}')"
@@ -348,7 +389,7 @@ JSON
   timeout 52s scripts/headless.sh "${gpu_flag[@]}" --size 1920x1080 --scale 1.25 \
     --after 20 --shot "$work/heavy.png" -- \
     env -u JOURNAL_STREAM QGREET_CONFIG="$hcfg" QGREET_DRY_VOLUME=1 \
-    QGREET_FRAME_STATS=1 \
+    QGREET_FRAME_STATS=1 QGREET_GPU_TIMERS=1 \
     RUST_LOG="info,qgreet_render::video=debug" \
     XDG_STATE_HOME="$hstate" XDG_CACHE_HOME="$hcache" XDG_CONFIG_HOME="$hxdg" \
     bash -c '
@@ -440,6 +481,32 @@ JSON
   hr_max="$(echo "$hrender" | tail -1)"
   echo "  worker mpv render_ms (after the first second): p50=${hr_p50} p95=${hr_p95} max=${hr_max}; cold-start max=${hcold}"
 
+  # Per-stage GL timer queries (`QGREET_GPU_TIMERS=1`): the renderer brackets
+  # the video blit, the frost glass pass and the UI pass, and times the buffer
+  # swap. The first window is the cold start (one-time shader/chain compile),
+  # so it is dropped. For each stage this reports the median per-window p50,
+  # the worst per-window p95 (the bound) and the single worst frame.
+  gpu_lines="$(grep 'gpu stage stats' "$hlog" || true)"
+  gpu_budget="8.0"
+  gpu_worst_p95="0"; gpu_worst_stage=""
+  if [ -z "$gpu_lines" ]; then
+    if [ "${#gpu_flag[@]}" -gt 0 ]; then
+      fail "heavy clip: no GPU stage timings were logged (QGREET_GPU_TIMERS=1)"
+    fi
+  else
+    for stage in video glass ui swap; do
+      s50="$(echo "$gpu_lines" | tail -n +2 | grep -o "${stage}_p50=[0-9.]*" | cut -d= -f2 | sort -n | awk '{v[NR]=$1} END {print v[int((NR+1)/2)]}')"
+      s95="$(echo "$gpu_lines" | tail -n +2 | grep -o "${stage}_p95=[0-9.]*" | cut -d= -f2 | sort -n | tail -1)"
+      smax="$(echo "$gpu_lines" | tail -n +2 | grep -o "${stage}_max=[0-9.]*" | cut -d= -f2 | sort -n | tail -1)"
+      sshare="$(awk -v a="${s95:-0}" -v i="$hinterval" 'BEGIN { printf "%.0f", 100*a/i }')"
+      echo "  GPU ${stage}: p50=${s50} ms, worst window p95=${s95} ms, peak=${smax} ms (${sshare}% of the ${hinterval} ms budget)"
+      if awk -v a="${s95:-0}" -v b="$gpu_worst_p95" 'BEGIN { exit !(a > b) }'; then
+        gpu_worst_p95="${s95:-0}"; gpu_worst_stage="$stage"
+      fi
+    done
+    echo "  slowest GL stage: ${gpu_worst_stage} (worst window p95=${gpu_worst_p95} ms, hard bound ${gpu_budget} ms)"
+  fi
+
   hx="$(grep -c 'crossfade started' "$hlog" || true)"
   echo "  repeats/crossfades: $hx"
   if [ "${#gpu_flag[@]}" -gt 0 ]; then
@@ -447,6 +514,8 @@ JSON
     [ "$hdrop" -eq "${hfirstdrop:-0}" ] || fail "heavy clip: mpv dropped frames after the cold start ($hdrop, cold ${hfirstdrop:-0})"
     assert_le "${hlate:-1}" 0 "heavy clip: mpv reported late frames (vo-delayed-frame-count)"
     assert_ge "${hx:-0}" 1 "heavy clip: the repeat boundary was not exercised"
+    [ -n "$gpu_worst_stage" ] || fail "heavy clip: no GPU stage timings were logged"
+    assert_le "$gpu_worst_p95" "$gpu_budget" "heavy clip: the slowest GL stage blew the per-stage bound"
     # The present-gap numbers are reported here; task 3 measures the per-stage
     # GPU cost and owns the hard per-stage bound. Strict mode is for that pass.
     if awk -v m="$hmax" -v b="$hbudget" 'BEGIN { exit !(m > b) }'; then

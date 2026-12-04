@@ -87,6 +87,17 @@ so the first visible entrance frame does not rasterise every run mid-animation. 
 is the display interval derived from the logged callback spacing, not a constant
 (`tests/startup-freeze.sh`). **[call]**
 
+**Frame and GPU instrumentation**: off by default. `QGREET_FRAME_STATS=1` logs one
+line per second with the present-interval distribution (`avg/p95/max`, `over_1_5x`),
+the redraw reasons, the blur compute/reuse counts and mpv's `frame-drop-count` /
+`vo-delayed-frame-count`. `QGREET_GPU_TIMERS=1` adds optional non-blocking
+`GL_TIME_ELAPSED` queries around the video pass, the glass pass and the UI pass plus the
+buffer swap, and logs per-stage p50/p95/max per second; a finished query is polled with a
+zero timeout on a later frame, so the render loop never waits on the GPU. `--no-ui`
+standalone runs give the same numbers with the card removed, isolating the video path
+(`just dev-real-noui`). The measured budgets live in `tests/playback-quality.sh`
+(sharpness, continuity, heavy clip) and `tests/scale-check.sh` (output scale matrix). **[call]**
+
 **Windows**: one `zwlr_layer_surface_v1` per selected monitor, layer `overlay`, anchored to
 all edges, exclusive zone -1, keyboard interactivity `exclusive`, namespace `qgreet`.
 `--windowed` (dev) creates a normal `xdg_toplevel` instead and never grabs the keyboard.

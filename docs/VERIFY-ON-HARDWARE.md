@@ -535,12 +535,20 @@ deterministic gates are green; these are the owner's real-hardware confirmations
    Expected:
 
    ```
-   PASS: qGreet renders the native-size frame as sharply as plain mpv (RMSE 0.0087 <= 0.012)
+   == A. sharpness: qGreet --no-ui vs plain mpv at the physical 1920x1080
+     source: a real frame at t=7 s of shinano_sway.mp4
+     qGreet vs mpv --vo=gpu      RMSE = 0.00117 (bound 0.004)
+     qGreet vs mpv --vo=gpu-next RMSE = 0.00227
+     mpv --vo=gpu vs --vo=gpu-next RMSE = 0.00228 (the VOs' own divergence)
+   PASS: qGreet renders the real 1080p frame as sharply as plain mpv (RMSE ... <= 0.004)
    PASS: sharp like plain mpv, FBO at native size, per-slot continuity, no late frames, no post-start drops
    ...
    boundaries=N bad_incoming=0 bad_outgoing=0
    OK: repeats are seamless switches (no poster, no frozen repeat, first-frame replay, no audio re-gate)
    ```
+
+   (When the owner's clip is absent, part A falls back to a synthetic testsrc2 frame with
+   the older 0.012 bound and prints `source: synthetic testsrc2`.)
 
 2. **Real-GPU sharpness and pacing** (`[U]`; headless, safe). On the owner's machine the same
    gate uses the real render node (`/dev/dri/renderD128`) and VAAPI, so it measures the
@@ -581,3 +589,91 @@ deterministic gates are green; these are the owner's real-hardware confirmations
 
 4. **M6 stays closed.** The 60-minute soak and the perf numbers remain M6 work; do not start
    them from this pass.
+
+## Per-stage GPU cost, physical-size sharpness and output scale (pre-M6)
+
+The owner's bar for this pass: on the real machine qGreet must look and play like plain
+`mpv` — smooth at the video's own rate, equally sharp, no freeze at start, repeat or switch.
+The agent measured every one of these on the reference GPU through the headless rig and
+fixed what the numbers exposed; the boxes below are the owner's eye and the real panel.
+
+1. **Per-stage GPU cost and zero-copy** (`[U]`; headless, safe, does not touch the session).
+   `just playback-quality` part C now plays the real 1080p60 clip through the supervisor at
+   the eDP-1 geometry and prints the per-stage GL timer report. Paste the whole `== C`
+   block back. Expected shape:
+
+   ```
+   == C. real heavy clip at the eDP-1 pixel size (1920x1080, fractional scale 1.25)
+     decoder: slot=1 hwdec="vaapi"
+     video FBO: video FBO pair created width=1920 height=1080
+     zero-copy: vaapi (EGL dmabuf import via MPV_RENDER_PARAM_WL_DISPLAY), no readback path
+     GPU video: p50=~1.6 ms, worst window p95=~2.8 ms, peak=~5 ms (~17% of the 16.667 ms budget)
+     GPU glass: p50=~0.08 ms, ...
+     GPU ui:    p50=~0.07 ms, ... (peaks on the once-per-second clock raster)
+     GPU swap:  p50=~0.8 ms, ...
+     slowest GL stage: ... (worst window p95=... ms, hard bound 8.0 ms)
+   ```
+
+   `QGREET_QUALITY_STRICT=1 just playback-quality` is the strict run: it additionally
+   enforces the two-source-interval present-gap budget. Run both and paste the `== C` block
+   from each. If the strict run fails, keep the printed
+   `logs kept in /tmp/qgreet-quality-*` directory and paste the `frame stats`, `gpu stage
+   stats` and `mpv frame rendered` lines around the worst window.
+
+2. **UI off vs UI on** (`[U]`; windowed, safe). This is the separation the owner asked for;
+   the agent measured it on the reference GPU and found no measurable blur cost, but only
+   the real panel can confirm the look does not change when the UI is hidden. Run the UI-off
+   path for ~30 s, then the normal `just dev-real` for comparison:
+
+   ```
+   just dev-real-noui 2>&1 | tee /tmp/qgreet-noui.log    # first clip in ~/qSets/qGreet
+   grep -E 'frame stats|gpu stage stats' /tmp/qgreet-noui.log | tail -20
+   QGREET_VIDEO=/path/to/another/clip just dev-real-noui  # optional second clip
+   ```
+
+   Paste the last few `gpu stage stats` lines and the `frame stats` lines. The agent's
+   reference numbers are on the `docs/DECISIONS.md` 2026-12-04 entry; anything within noise
+   of them means no regression. Then run `just dev-real` with the card visible and confirm
+   the video is equally smooth and sharp with the UI drawn (the card only covers its own
+   corner).
+
+3. **Sharpness and smoothness next to plain `mpv`** (`[U]`; windowed, safe). This is the
+   owner's own A/B. With `just dev-real` open on the real library, play the same clip in
+   plain `mpv` on the same output and compare by eye:
+
+   ```
+   mpv --no-config "$HOME/qSets/qGreet/shinano_sway.mp4"    # default vo (gpu-next)
+   mpv --no-config --vo=gpu "$HOME/qSets/qGreet/shinano_sway.mp4"
+   ```
+
+   qGreet must be as sharp as both and as smooth as the gpu one (its renderer). Watch at
+   least one repeat and one clip-to-clip switch: no stutter, no frozen frame, no visible
+   residual or wrong poster. Report which, if any, looks softer or less smooth, and whether
+   it differs between the two mpv invocations.
+
+4. **Real output scale and the scale matrix** (`[U]`; headless, safe). `just scale-check`
+   runs the layer-shell greeter across scales 1.0/1.25/1.5/2.0 at 1920x1080 and 2560x1440,
+   a mid-run `1.25 -> 1.0` change and two mixed-scale outputs, asserting buffer == physical
+   size, the render scale, a native video FBO and no panic. Run it and paste the summary:
+
+   ```
+   just scale-check 2>&1 | tee /tmp/qgreet-scale.log
+   ```
+
+   Then, on the real login, confirm the same at the panel's own scale (1.25) and, if an
+   external monitor is attached, on both outputs at once (the headless rig can change
+   scales and run two outputs, but only the real session proves niri's own scale handling
+   and hotplug):
+
+   ```
+   systemctl --user restart qgreet
+   journalctl --user -u qgreet -b --since '1 min ago' -o cat | \
+     grep -E 'pane created|preferred fractional scale|OpenGL context'
+   niri msg outputs
+   ```
+
+   Expect a pane per output with `fractional=true viewporter=true` and `preferred
+   fractional scale factor=1.25` on the panel. Change the scale live with
+   `niri msg output <name> scale 1.0` while the greeter is up; the card and text must
+   re-raster sharp at the new scale with no jump and no crash (the agent proved the
+   equivalent via `swaymsg`). Paste the journal lines and the `niri msg outputs` block.

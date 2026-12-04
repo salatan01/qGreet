@@ -1824,6 +1824,7 @@ impl State {
                     .and_then(|()| gl.draw(frame, scene));
                 let draw_ms = draw_started.elapsed().as_millis();
                 let after = gl.blur_counts();
+                let gpu_times = gl.take_gpu_times();
                 if record_stats {
                     self.stats.add_blur(
                         after.computes.saturating_sub(before.computes),
@@ -1831,6 +1832,9 @@ impl State {
                     );
                     self.stats
                         .add_uploads(self.card.uploads().saturating_sub(uploads_before));
+                    if let Some(times) = gpu_times {
+                        self.stats.add_gpu(times);
+                    }
                 }
                 match result {
                     Ok(()) => {

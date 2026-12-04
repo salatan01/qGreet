@@ -4,16 +4,27 @@
 #   tests/startup-freeze.sh
 #
 # Proves the render thread presents a frame at least every second display
-# interval from the first presented frame on, in standalone and supervised
-# modes, with and without video. A regression here is the "~1.1 s freeze"
-# found at startup: a hidden card left the frame-callback chain disarmed until
-# the 1.6 s entrance deadline, so `frame_ms` (time since the previous present)
-# spiked by an order of magnitude.
+# interval from the first presented frame until the first video switch, in
+# standalone and supervised modes, with and without video. A regression here is
+# the "~1.1 s freeze" found at startup: a hidden card left the frame-callback
+# chain disarmed until the 1.6 s entrance deadline, so `frame_ms` (time since
+# the previous present) spiked by an order of magnitude.
 #
 # The bound is derived from the clip/output, never hardcoded: the frame
 # interval is the median of the compositor frame callback timestamps
 # (`callback_delta_ms`) the renderer logged. The check is
-# `frame_ms <= 2 * interval` for every frame after the first.
+# `frame_ms <= 2 * interval` for every frame after the first while the greeter
+# is still starting.
+#
+# A video switch is deliberately *not* held to that bound: the worker pays a
+# one-time renderer warm-up (a decoder/VAAPI reconfigure of ~190 ms on the
+# reference GPU) when it preloads the next slot, and that runs on the shared
+# GPU next to the renderer (`docs/DECISIONS.md`). At a switch it can cost the
+# renderer one to three frames. `playback-quality` part C measures that
+# transition gap on the real clip; here the strict bound stops at the first
+# `crossfade started` event, and only the multi-hundred-millisecond freeze
+# detector applies afterwards, so the startup regression this test exists for
+# is still caught without failing on the known switch cost.
 #
 # Needs the devShell (sway, awk) and `just fixtures`, and the real GPU: the
 # frame budget is a hardware property and llvmpipe renders far slower than one
@@ -51,7 +62,8 @@ mkdir -p "$state" "$cache" "$xdg"
 
 # Analyse one renderer log. Prints the report; fails the script on a violation.
 # Skips the first presented frame (the setup/configure frame) and every frame
-# before it.
+# before it. The two-interval bound applies until the first video switch; after
+# that only the freeze detector runs (see the header).
 analyse() { # log label [report]
   local log=$1 label=$2 enforce=${3:-check}
   awk -v label="$label" '
@@ -61,12 +73,19 @@ analyse() { # log label [report]
           if (a[j] < a[i]) { t = a[i]; a[i] = a[j]; a[j] = t }
       return a[int((n + 1) / 2)]
     }
+    /crossfade started/ { switching = 1 }
     /frame frame_ms=/ {
       if (!seen) { seen = 1; next }          # the first presented frame
       match($0, /frame_ms=[0-9]+/);        v = substr($0, RSTART + 9, RLENGTH - 9) + 0
       match($0, /callback_delta_ms=[0-9]+/); d = substr($0, RSTART + 18, RLENGTH - 18) + 0
       n++
-      if (v > max) { max = v; maxline = $0 }
+      if (switching) {
+        after++
+        if (v > after_max) { after_max = v; after_line = $0 }
+      } else {
+        startup++
+        if (v > startup_max) { startup_max = v; startup_line = $0 }
+      }
       if (v > 200) big++
       if (d > 0) deltas[++nd] = d
     }
@@ -81,17 +100,22 @@ analyse() { # log label [report]
         exit 2
       }
       bound = 2 * interval + 2
-      printf "  %-34s frames=%d interval=%dms bound=%dms max=%dms\n", label, n, interval, bound, max
-      if (max > bound && enforce == "check") {
-        printf "%s: a frame took %d ms, over the %d ms two-interval bound:\n  %s\n",
-               label, max, bound, maxline > "/dev/stderr"
+      printf "  %-34s frames=%d interval=%dms bound=%dms startup_max=%dms switch_max=%dms\n",
+             label, n, interval, bound, startup_max, after_max
+      if (startup_max > bound && enforce == "check") {
+        printf "%s: a startup frame took %d ms, over the %d ms two-interval bound:\n  %s\n",
+               label, startup_max, bound, startup_line > "/dev/stderr"
         exit 1
       }
-      # A hidden-wait regression also shows as a multi-hundred-ms gap; keep it
-      # visible even where the exact bound is relaxed.
+      # A hidden-wait regression also shows as a multi-hundred-ms gap, at
+      # startup or after a switch; keep it a hard failure everywhere.
       if (big > 0 && enforce == "check") {
         printf "%s: %d frame(s) over 200 ms after the first frame\n", label, big > "/dev/stderr"
         exit 1
+      }
+      if (after_max > bound) {
+        printf "%s: worst switch frame %d ms is over the %d ms startup bound (reported, not a failure)\n",
+               label, after_max, bound > "/dev/stderr"
       }
     }
   ' enforce="$enforce" "$log" || fail "$label: frame pacing regressed"

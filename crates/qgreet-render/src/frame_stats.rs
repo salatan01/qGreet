@@ -82,6 +82,24 @@ fn summarise(intervals: &[f64], refresh_ms: f64) -> Option<Summary> {
     })
 }
 
+/// The p50/p95/max of one stage's samples, nearest-rank; `None` when empty.
+fn stage_percentiles(samples: &[f64]) -> Option<(f64, f64, f64)> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let count = sorted.len();
+    let at = |percent: usize| {
+        let index = (count * percent)
+            .div_ceil(100)
+            .saturating_sub(1)
+            .min(count - 1);
+        sorted.get(index).copied().unwrap_or(0.0)
+    };
+    Some((at(50), at(95), sorted.last().copied().unwrap_or(0.0)))
+}
+
 /// The per-second accumulator. Lives in `State` and is inert unless enabled.
 pub(crate) struct FrameStats {
     enabled: bool,
@@ -108,6 +126,9 @@ pub(crate) struct FrameStats {
     mistimed_count: i64,
     vf_fps: f64,
     pts_ms: Option<i64>,
+    /// Per-stage GPU milliseconds in this window: `[video, glass, ui, swap]`
+    /// (`QGREET_GPU_TIMERS=1`). Empty when the timers are off.
+    gpu: [Vec<f64>; 4],
 }
 
 impl std::fmt::Debug for FrameStats {
@@ -145,6 +166,7 @@ impl FrameStats {
             mistimed_count: 0,
             vf_fps: 0.0,
             pts_ms: None,
+            gpu: std::array::from_fn(|_| Vec::new()),
         }
     }
 
@@ -233,6 +255,58 @@ impl FrameStats {
         self.texture_uploads = self.texture_uploads.saturating_add(uploads);
     }
 
+    /// Record one frame's completed per-stage GPU times (`[video, glass, ui,
+    /// swap]`, milliseconds). Stages without a sample are skipped.
+    pub(crate) fn add_gpu(&mut self, times: [Option<f64>; 4]) {
+        if !self.enabled {
+            return;
+        }
+        for (samples, value) in self.gpu.iter_mut().zip(times) {
+            if let Some(ms) = value
+                && ms.is_finite()
+                && ms >= 0.0
+            {
+                samples.push(ms);
+            }
+        }
+    }
+
+    /// One line per window with the per-stage GPU p50/p95/max when the timer
+    /// instrumentation is on. A stage with no completed sample in the window
+    /// reports `-1` (e.g. `glass` when no card is drawn).
+    fn emit_gpu(&self) {
+        if self.gpu.iter().all(Vec::is_empty) {
+            return;
+        }
+        let stats: [Option<(f64, f64, f64)>; 4] = std::array::from_fn(|index| {
+            self.gpu
+                .get(index)
+                .and_then(|samples| stage_percentiles(samples))
+        });
+        let at = |index: usize, part: fn((f64, f64, f64)) -> f64| {
+            stats.get(index).copied().flatten().map_or(-1.0, part)
+        };
+        let p50 = |index: usize| at(index, |triple| triple.0);
+        let p95 = |index: usize| at(index, |triple| triple.1);
+        let max = |index: usize| at(index, |triple| triple.2);
+        tracing::info!(
+            video_p50 = format_args!("{:.2}", p50(0)),
+            video_p95 = format_args!("{:.2}", p95(0)),
+            video_max = format_args!("{:.2}", max(0)),
+            glass_p50 = format_args!("{:.2}", p50(1)),
+            glass_p95 = format_args!("{:.2}", p95(1)),
+            glass_max = format_args!("{:.2}", max(1)),
+            ui_p50 = format_args!("{:.2}", p50(2)),
+            ui_p95 = format_args!("{:.2}", p95(2)),
+            ui_max = format_args!("{:.2}", max(2)),
+            swap_p50 = format_args!("{:.2}", p50(3)),
+            swap_p95 = format_args!("{:.2}", p95(3)),
+            swap_max = format_args!("{:.2}", max(3)),
+            samples = self.gpu.first().map_or(0, Vec::len),
+            "gpu stage stats"
+        );
+    }
+
     fn reset(&mut self, now: Instant) {
         self.window_start = now;
         self.intervals.clear();
@@ -243,11 +317,15 @@ impl FrameStats {
         self.blur_computes = 0;
         self.blur_reuses = 0;
         self.texture_uploads = 0;
+        for samples in &mut self.gpu {
+            samples.clear();
+        }
         // Do not count the cross-window gap as an interval.
         self.last_present = None;
     }
 
     fn emit(&self, now: Instant) {
+        self.emit_gpu();
         let window_ms = now
             .saturating_duration_since(self.window_start)
             .as_secs_f64()
@@ -333,6 +411,32 @@ mod tests {
     #[test]
     fn an_empty_window_has_no_summary() {
         assert!(summarise(&[], 1000.0 / 60.0).is_none());
+    }
+
+    #[test]
+    fn stage_percentiles_use_nearest_rank() {
+        assert!(stage_percentiles(&[]).is_none());
+        let triple = stage_percentiles(&[1.0, 2.0, 3.0, 4.0]);
+        let Some((p50, p95, max)) = triple else {
+            panic!("four samples must summarise");
+        };
+        assert!((p50 - 2.0).abs() < f64::EPSILON);
+        assert!((p95 - 4.0).abs() < f64::EPSILON);
+        assert!((max - 4.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn gpu_samples_accumulate_until_reset() {
+        let now = Instant::now();
+        let mut stats = stats(now);
+        stats.add_gpu([Some(1.0), None, Some(3.0), Some(0.5)]);
+        stats.add_gpu([Some(2.0), Some(4.0), None, Some(1.5)]);
+        assert_eq!(stats.gpu.first().map(Vec::len), Some(2));
+        assert_eq!(stats.gpu.get(1).map(Vec::len), Some(1));
+        assert_eq!(stats.gpu.get(2).map(Vec::len), Some(1));
+        assert_eq!(stats.gpu.get(3).map(Vec::len), Some(2));
+        stats.reset(now);
+        assert!(stats.gpu.iter().all(Vec::is_empty));
     }
 
     #[test]
