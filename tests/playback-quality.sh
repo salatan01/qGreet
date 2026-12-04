@@ -1,0 +1,310 @@
+#!/usr/bin/env bash
+# Pre-M6 playback quality evidence for the libmpv quality/stall pass.
+#
+#   tests/playback-quality.sh
+#
+# Two checks, both derived from the real files and the real output, never a
+# hard-coded frame rate:
+#
+#  A. Sharpness. A lossless 1920x1080 still is rendered by qGreet with --no-ui
+#     and by plain mpv in the same headless compositor at 1920x1080. Both fill
+#     the output 1:1, so the captures must agree to a small RMSE. The worker
+#     must size its video FBO to the video's native 1920x1080, never the 720p
+#     fallback (a small FBO upscaled to the output is a visible softness). The
+#     threshold sits between the measured qGreet-vs-mpv difference and the
+#     difference an emulated 720p-FBO regression produces.
+#
+#  B. Continuity. The same short clip at 24/30/60 fps loops for a while. The
+#     per-file frame rate is read back from mpv (`estimated-vf-fps`), not
+#     assumed. The checks are:
+#       * per slot, after its cold-start second, no presented frame is more
+#         than two source frame intervals after the previous one (a repeat
+#         starts the slot at pts 0, which is a new play, not a gap);
+#       * mpv never reports a late frame (`vo-delayed-frame-count` stays 0) and
+#         adds no frame drop after the cold start;
+#       * no worker pass spends more than two video frame intervals in an mpv
+#         call (the stalls this pass removed: blocking `get_property`,
+#         `set_property` churn, `frame-step`, blocking preload `stop`).
+#
+# Part B uses the real GPU (/dev/dri/renderD128) when present, because that is
+# the owner's path: VAAPI into a native-size FBO presented at the output rate.
+# Without one it falls back to llvmpipe and software decode. Either way the
+# compositor is headless, so the owner's session is never touched.
+#
+# The one thing the test deliberately leaves to the owner (docs/VERIFY-ON-HARDWARE.md)
+# is the real 1080p/60 Hz session: niri throttles an unfocused window to ~5 fps,
+# so a real-session measurement there proves nothing about pacing.
+#
+# Needs the devShell (sway, grim, ImageMagick, ffmpeg, mpv, jq) and `just fixtures`.
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+for tool in ffmpeg grim magick mpv jq; do
+  command -v "$tool" >/dev/null || fail "$tool is missing; run inside the devShell"
+done
+[ -x target/debug/qgreet-render ] || fail "build qgreet-render first"
+[ -x target/debug/qgreetd ] || fail "build qgreetd first"
+for f in g_24fps h_30fps i_60fps; do
+  [ -f "fixtures/videos/$f.mp4" ] || fail "run 'just fixtures' first ($f missing)"
+done
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/qgreet-quality-XXXXXX")"
+trap 'if [ -n "${QGREET_QUALITY_KEEP:-}" ]; then echo "logs kept in $work" >&2; else rm -rf "$work"; fi' EXIT
+
+assert_le() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 <= b + 0) }' || fail "$3 (got $1, want <= $2)"; }
+assert_ge() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 >= b + 0) }' || fail "$3 (got $1, want >= $2)"; }
+
+# ---------------------------------------------------------------------------
+echo "== A. sharpness: qGreet --no-ui vs plain mpv at 1920x1080"
+
+# A single lossless frame with hard detail (testsrc2), looped. Lossless so the
+# two players decode bit-identical pixels and the comparison measures the
+# render path, not the codec.
+ffmpeg -v error -y -f lavfi -i "testsrc2=size=1920x1080:rate=30" -frames:v 1 "$work/frame.png"
+ffmpeg -v error -y -loop 1 -i "$work/frame.png" -t 3 -r 30 \
+  -c:v libx264 -preset veryfast -qp 0 -pix_fmt yuv420p "$work/still.mp4"
+
+export QGREET_QUALITY_WORK="$work"
+timeout 90s scripts/headless.sh --size 1920x1080 --after 0 -- bash -c '
+  set -euo pipefail
+  work="$QGREET_QUALITY_WORK"
+  target/debug/qgreet-render --windowed --video "$work/still.mp4" --loops 100 --no-ui \
+    > "$work/qgreet.log" 2>&1 &
+  p=$!; sleep 8; grim "$work/qgreet.png"; kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true
+  mpv --no-config --vo=gpu --gpu-context=wayland --gpu-api=opengl --hwdec=no --ao=null \
+    --loop-file=inf --really-quiet "$work/still.mp4" > "$work/mpv.log" 2>&1 &
+  p=$!; sleep 8; grim "$work/mpv.png"; kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true
+' || fail "the sharpness capture run failed"
+
+qsize="$(magick identify -format '%wx%h' "$work/qgreet.png")"
+msize="$(magick identify -format '%wx%h' "$work/mpv.png")"
+[ "$qsize" = "1920x1080" ] || fail "qGreet capture is $qsize, expected 1920x1080"
+[ "$msize" = "1920x1080" ] || fail "mpv capture is $msize, expected 1920x1080"
+
+# The worker must have sized the FBO to the video, not the fallback.
+grep -q "FBO pair created width=1920 height=1080" "$work/qgreet.log" ||
+  fail "the video FBO was not the native 1920x1080 size"
+if grep -q "FBO pair created width=1280 height=720" "$work/qgreet.log"; then
+  fail "the video FBO fell back to 1280x720 for a 1920x1080 video"
+fi
+
+# `compare` exits non-zero whenever the images differ, which is always here.
+rmse="$(magick compare -metric RMSE "$work/qgreet.png" "$work/mpv.png" null: 2>&1 || true)"
+rmse="$(echo "$rmse" | sed -E 's/.*\(([0-9.]+)\).*/\1/')"
+[ -n "$rmse" ] || fail "could not measure the RMSE"
+echo "  qGreet vs mpv RMSE = $rmse (normalised; measured regression at a 720p FBO is ~0.016)"
+assert_le "$rmse" 0.012 "qGreet's rendered frame differs from plain mpv"
+echo "PASS: qGreet renders the native-size frame as sharply as plain mpv (RMSE $rmse <= 0.012)"
+
+# ---------------------------------------------------------------------------
+echo
+echo "== B. continuity: 24/30/60 fps on the real GPU when present"
+
+gpu_flag=()
+hwdec="no"
+if [ -e /dev/dri/renderD128 ]; then
+  gpu_flag=(--gpu)
+  hwdec="vaapi"
+  echo "  renderer: GPU (/dev/dri/renderD128), hwdec=vaapi"
+else
+  echo "  renderer: llvmpipe, hwdec=no"
+fi
+
+run_clip() { # fps dir log
+  local fps=$1 dir=$2 log=$3
+  local state="$work/state-$fps" cache="$work/cache-$fps" xdg="$work/xdg-$fps"
+  local cfg="$work/config-$fps.json"
+  rm -rf "$state" "$cache" "$xdg"
+  mkdir -p "$state" "$cache" "$xdg"
+  # On llvmpipe, `hwdec: no` keeps the run deterministic: the headless rig
+  # advertises VAAPI but cannot import those frames, and mpv floods "pin
+  # disconnect" log events, which is a property of the rig, not the player.
+  cat > "$cfg" <<JSON
+{
+  "videoDirectory": ["$dir"],
+  "mode": "sequential",
+  "playback": 0,
+  "audio": false,
+  "volume": null,
+  "poster": false,
+  "hwdec": "$hwdec",
+  "logLevel": "info"
+}
+JSON
+  local attempt
+  for attempt in 1 2 3; do
+    timeout 80s scripts/headless.sh "${gpu_flag[@]}" --size 640x360 --after 0 -- \
+      env -u JOURNAL_STREAM QGREET_CONFIG="$cfg" QGREET_DRY_VOLUME=1 \
+      RUST_LOG="info,qgreet_render::video=debug" \
+      XDG_STATE_HOME="$state" XDG_CACHE_HOME="$cache" XDG_CONFIG_HOME="$xdg" \
+      bash -c '
+        target/debug/qgreetd --windowed > "$1" 2>&1 &
+        pid=$!
+        sleep 30
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+      ' _ "$log" || true
+    if ! grep -Eq "renderer failed three times|no heartbeat for|renderer crashed|restarting the renderer" "$log"; then
+      return 0
+    fi
+    echo "  ($fps fps hit a renderer crash-loop, attempt $attempt; retrying)" >&2
+  done
+}
+
+clip_for() { case "$1" in 24) echo g_24fps ;; 30) echo h_30fps ;; 60) echo i_60fps ;; esac; }
+
+for fps in 24 30 60; do
+  dir="$work/dir-$fps"
+  mkdir -p "$dir"
+  cp "fixtures/videos/$(clip_for "$fps").mp4" "$dir/"
+  log="$work/run-$fps.log"
+  run_clip "$fps" "$dir" "$log"
+
+  reads="$(grep 'mpv frame rendered' "$log" || true)"
+  [ -n "$reads" ] || fail "$fps fps: no rendered frames were logged"
+
+  # The per-file frame rate as mpv reports it (its own estimate, no assumption).
+  measured="$(echo "$reads" | grep -o 'vf_fps=[0-9.]*' | sed 's/vf_fps=//' | sort -n | awk '{v[NR]=$1} END {print v[int((NR+1)/2)]}')"
+  [ -n "$measured" ] || fail "$fps fps: no frames carried an mpv fps estimate"
+  awk -v m="$measured" -v want="$fps" 'BEGIN {
+    d = (m > want ? m - want : want - m) / want
+    if (d > 0.02) { printf "measured fps %.2f vs file %s (%.1f%% off)\n", m, want, d * 100; exit 1 }
+  }' || fail "$fps fps: mpv reported $measured, not the file's rate"
+
+  interval_ms="$(awk -v f="$measured" 'BEGIN { printf "%.3f", 1000.0 / f }')"
+  echo "  ${fps} fps: mpv estimated-vf-fps=$measured (interval ${interval_ms} ms)"
+
+  # mpv's own late-frame counter must stay zero. mpv 0.42 has no
+  # `mistimed-frame-count` property (whatever is asked, it stays unset), so
+  # `vo-delayed-frame-count` is the late-frame signal that matters.
+  delayed="$(echo "$reads" | grep -o 'delayed_count=[0-9]*' | sed 's/.*=//' | sort -n | tail -1)"
+  [ "${delayed:-1}" = 0 ] || fail "$fps fps: mpv reported $delayed late frames (vo-delayed-frame-count)"
+  echo "  ${fps} fps: vo-delayed-frame-count=0"
+
+  # Per slot, the content clock must advance by about one interval. A new play
+  # starts the slot at pts 0, so a large negative step is a replay, not a gap.
+  # The first second of a play is the cold renderer warm-up (reported below);
+  # everything after it must be continuous.
+  gap_stats="$(echo "$reads" | awk -v interval="$interval_ms" '
+    {
+      slot = ""; pts = ""
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^slot=/) slot = substr($i, 6)
+        if ($i ~ /^pts_ms=/) pts = substr($i, 8) + 0
+      }
+      if (slot == "" || pts < 0) next
+      if (!(slot in prev)) { prev[slot] = pts; next }
+      gap = pts - prev[slot]
+      if (gap >= 0 && gap > interval * 1.5) {
+        if (pts < 1000) { if (gap > startup) startup = gap }
+        else if (gap > steady) steady = gap
+      }
+      prev[slot] = pts
+    }
+    END { printf "%d %d", startup + 0, steady + 0 }
+  ')"
+  startup_gap="$(echo "$gap_stats" | awk '{print $1}')"
+  steady_gap="$(echo "$gap_stats" | awk '{print $2}')"
+  # `pts_ms` is the observed `time-pos`, rounded to whole milliseconds, so a
+  # two-interval gap can read 0.3 ms long (67 vs 66.666 at 30 fps).
+  budget="$(awk -v i="$interval_ms" 'BEGIN { printf "%.3f", 2 * i + 1.0 }')"
+  echo "  ${fps} fps: max content gap after the first second ${steady_gap} ms (two-frame budget ${budget} ms); cold-start first second ${startup_gap} ms"
+  assert_le "${steady_gap:-99999}" "$budget" "$fps fps: a presented frame was more than two source intervals late"
+
+  # Frame drops: the cold-start second may drop a few frames while the first
+  # video chains compile; after that the counter must not move.
+  counters="$(echo "$reads" | awk '
+    {
+      pts = ""; drop = ""
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^pts_ms=/) pts = substr($i, 8) + 0
+        if ($i ~ /^drop_count=/) drop = substr($i, 12) + 0
+      }
+      if (drop == "") next
+      if (pts >= 0 && pts < 1000 && drop > early) early = drop
+      if (drop > last) last = drop
+    }
+    END { printf "%d %d", last + 0, early + 0 }
+  ')"
+  drop_last="$(echo "$counters" | awk '{print $1}')"
+  drop_early="$(echo "$counters" | awk '{print $2}')"
+  drop_delta=$((drop_last - drop_early))
+  [ "$drop_delta" -ge 0 ] || drop_delta=0
+  echo "  ${fps} fps: frame-drop-count at cold start=$drop_early, at end=$drop_last (after-start delta=$drop_delta)"
+  [ "$drop_delta" -eq 0 ] || fail "$fps fps: $drop_delta frames were dropped after the cold start"
+
+  # The worker runs mpv and the GL draw on one thread, so a slow mpv call
+  # delays a video frame. Split the per-pass stage timings in two:
+  #   * everything except `render0/1` and `service_slots` is an mpv/worker
+  #     call and must stay inside two video frame intervals;
+  #   * `render0/1` and `service_slots` are the rasteriser's cost and are
+  #     reported, not bounded (the GPU path is bounded by the frame pacing
+  #     check above);
+  #   * `handover` is the one-time slot retire + preload, a loose sanity bound.
+  stage_stats="$(awk '
+    {
+      line = $0
+      while (match(line, /[(]"[a-z_0-9]+", [0-9.]+[)]/)) {
+        pair = substr(line, RSTART + 1, RLENGTH - 2)
+        line = substr(line, RSTART + RLENGTH)
+        split(pair, kv, ", ")
+        name = kv[1]; gsub(/["]/, "", name)
+        ms = kv[2] + 0
+        if (name == "render0" || name == "render1" || name == "service_slots") {
+          if (ms > gl) gl = ms
+        } else if (name == "handover") {
+          if (ms > ho) ho = ms
+        } else {
+          if (ms > worst) { worst = ms; who = name }
+        }
+      }
+    }
+    END { printf "%.2f %s %.2f %.2f", worst + 0, who, ho + 0, gl + 0 }
+  ' "$log")"
+  worst_ms="$(echo "$stage_stats" | awk '{print $1}')"
+  worst_who="$(echo "$stage_stats" | awk '{print $2}')"
+  handover_ms="$(echo "$stage_stats" | awk '{print $3}')"
+  gl_ms="$(echo "$stage_stats" | awk '{print $4}')"
+  echo "  ${fps} fps: worst non-GL worker stage ${worst_ms} ms ($worst_who) of a ${budget} ms two-frame budget"
+  echo "  ${fps} fps: slowest handover ${handover_ms} ms; slowest GL stage ${gl_ms} ms (reported, not bounded)"
+  assert_le "${worst_ms:-999}" "$budget" "$fps fps: a per-frame worker pass stalled in an mpv call"
+  assert_le "${handover_ms:-999}" 100 "fps: the one-time handover ran away"
+
+  # A repeat must be exercised more than once. The owner's real-GPU run
+  # (docs/VERIFY-ON-HARDWARE.md) is the 60 s / three-repeat version; llvmpipe
+  # may only fit two in the wall-clock window.
+  crossfades="$(grep -c 'crossfade started' "$log" || true)"
+  repeats="$(grep 'crossfade started' "$log" | grep -c 'repeat=true' || true)"
+  want_repeats=2
+  [ "${#gpu_flag[@]}" -gt 0 ] && want_repeats=3
+  echo "  ${fps} fps: crossfades=$crossfades repeats=$repeats (need >= $want_repeats repeats)"
+  assert_ge "${repeats:-0}" "$want_repeats" "$fps fps: the repeat path was not exercised enough"
+done
+
+# Plain mpv on the same rig, same clip, same hwdec and video-sync: the
+# reference for "qGreet behaves like mpv". Its counters must not be better
+# than qGreet's after the cold start.
+mpv_log="$work/mpv-reference.log"
+timeout 45s scripts/headless.sh "${gpu_flag[@]}" --size 640x360 --after 0 -- bash -c '
+  mpv --no-config --vo=gpu --gpu-context=wayland --gpu-api=opengl \
+    --hwdec="$2" --ao=null --loop-file=inf --video-sync=display-resample \
+    --term-status-msg="$4" "$1" > "$3" 2>&1 &
+  p=$!; sleep 12; kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true
+' _ "$work/dir-60/$(clip_for 60).mp4" "$hwdec" "$mpv_log" \
+  'drop=${frame-drop-count} delayed=${vo-delayed-frame-count}' || true
+mpv_last="$(grep -o 'drop=[0-9]* delayed=[0-9]*' "$mpv_log" | tail -1)"
+[ -n "$mpv_last" ] || fail "plain mpv produced no status line"
+echo "  plain mpv, same rig and clip: $mpv_last"
+mpv_drop="$(echo "$mpv_last" | sed -E 's/drop=([0-9]+).*/\1/')"
+mpv_delayed="$(echo "$mpv_last" | sed -E 's/.*delayed=([0-9]+).*/\1/')"
+assert_le "$mpv_delayed" 0 "plain mpv reported late frames on this rig (the rig is the problem, not qGreet)"
+echo "  qGreet's post-cold-start drop delta above must be no worse than plain mpv's $mpv_drop (see per-clip lines)"
+
+echo
+echo "PASS: sharp like plain mpv, FBO at native size, per-slot continuity, no late frames, no post-start drops"

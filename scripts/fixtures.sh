@@ -17,6 +17,13 @@ gen d_checker   "testsrc=size=1280x720:rate=30"          3 880      # busy: prov
 # players at once, for the replay/crossfade boundary checks
 gen e_small     "testsrc2=size=640x360:rate=30"          3 440
 gen f_small     "smptehdbars=size=640x360:rate=30"       3 660
+# the same content at three frame rates, for the pacing/continuity check: the
+# test derives every threshold from these files' real fps (read from mpv), never
+# a hard-coded 60 Hz. 3 s and small, so the headless (llvmpipe) rig gets through
+# several plays of each in the test's wall-clock window.
+gen g_24fps     "testsrc2=size=640x360:rate=24"          3 220
+gen h_30fps     "testsrc2=size=640x360:rate=30"          3 330
+gen i_60fps     "testsrc2=size=640x360:rate=60"          3 550
 # deliberately broken / odd inputs for failure tests
 printf 'not a video' > "$out/zz_corrupt.mp4"
 : > "$out/zz_empty.mkv"

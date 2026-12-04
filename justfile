@@ -50,6 +50,11 @@ alpha-check: fixtures
 playback-check: fixtures
     cargo build -q -p qgreetd -p qgreet-render
     tests/playback-check.sh
+# sharpness vs plain mpv (RMSE at native size) and no mpv-call stalls at
+# 24/30/60 fps, the frame rate read back from mpv (headless compositor)
+playback-quality: fixtures
+    cargo build -q -p qgreetd -p qgreet-render
+    tests/playback-quality.sh
 # run the whole thing (supervisor + renderer) windowed on the CURRENT desktop, volume untouched
 dev: fixtures
     cargo run -q -p qgreetd -- --windowed

@@ -5,6 +5,7 @@
 #   scripts/headless.sh --shot shots/t3.png --after 3 -- <cmd...>
 #   scripts/headless.sh --outputs 2 -- <cmd...>
 #   scripts/headless.sh --compositor weston -- wayland-info
+#   scripts/headless.sh --gpu -- <cmd...>          # real GPU, not llvmpipe
 #
 # Default compositor: sway (headless backend). It is the only one in the devShell that
 # implements zwlr_layer_shell_v1 *and* exposes a wl_seat, so it carries the layer-shell
@@ -21,6 +22,7 @@ shot=""
 after=3
 outputs=1
 size="1280x720"
+gpu=0
 
 usage() {
   sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
@@ -33,6 +35,7 @@ while [ $# -gt 0 ]; do
     --after) after="$2"; shift 2 ;;
     --outputs) outputs="$2"; shift 2 ;;
     --size) size="$2"; shift 2 ;;
+    --gpu) gpu=1; shift 1 ;;
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
     *) break ;;
@@ -50,7 +53,14 @@ height="${size#*x}"
 # A private runtime dir makes the compositor's socket unambiguous.
 runtime="$(mktemp -d "${TMPDIR:-/tmp}/qgreet-headless-XXXXXX")"
 export XDG_RUNTIME_DIR="$runtime"
-export LIBGL_ALWAYS_SOFTWARE=1
+# Never inherit the owner's real session.
+unset WAYLAND_DISPLAY SWAYSOCK
+if [ "$gpu" -eq 1 ]; then
+  # Let Mesa pick the real render node (iris on the reference machine).
+  unset LIBGL_ALWAYS_SOFTWARE
+else
+  export LIBGL_ALWAYS_SOFTWARE=1
+fi
 
 cpid=""
 cleanup() {
@@ -84,6 +94,7 @@ case "$compositor" in
     export WLR_BACKENDS=headless
     export WLR_LIBINPUT_NO_DEVICES=1
     export WLR_RENDERER_ALLOW_SOFTWARE=1
+    export WLR_RENDERER=gles2
     export WLR_HEADLESS_OUTPUTS="$outputs"
     cat > "$runtime/sway.conf" <<EOF
 output * resolution $size
