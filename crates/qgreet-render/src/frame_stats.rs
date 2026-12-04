@@ -12,6 +12,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::video::VideoCounters;
+
 /// Why a frame was drawn. A frame can have several reasons at once (a video
 /// frame during the entrance, an input event just before a clock change).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -99,6 +101,13 @@ pub(crate) struct FrameStats {
     blur_reuses: u64,
     /// Text textures uploaded in this window.
     texture_uploads: u64,
+    /// mpv's counters at the last present in this window (cumulative drop /
+    /// delayed / mistimed counts, decoded fps and the displayed frame's pts).
+    drop_count: i64,
+    delayed_count: i64,
+    mistimed_count: i64,
+    vf_fps: f64,
+    pts_ms: Option<i64>,
 }
 
 impl std::fmt::Debug for FrameStats {
@@ -131,6 +140,11 @@ impl FrameStats {
             blur_computes: 0,
             blur_reuses: 0,
             texture_uploads: 0,
+            drop_count: 0,
+            delayed_count: 0,
+            mistimed_count: 0,
+            vf_fps: 0.0,
+            pts_ms: None,
         }
     }
 
@@ -142,10 +156,17 @@ impl FrameStats {
 
     /// Record one presented frame. The interval is measured between presents,
     /// i.e. the pacing the compositor actually saw, not a sleep interval.
-    pub(crate) fn present(&mut self, now: Instant, reasons: Reasons) {
+    /// `video` carries mpv's counters for the frame (cumulative drop/delayed/
+    /// mistimed counts, decoded fps, pts) for the summary line.
+    pub(crate) fn present(&mut self, now: Instant, reasons: Reasons, video: VideoCounters) {
         if !self.enabled {
             return;
         }
+        self.drop_count = video.drop_count;
+        self.delayed_count = video.delayed_count;
+        self.mistimed_count = video.mistimed_count;
+        self.vf_fps = video.vf_fps;
+        self.pts_ms = video.pts_ms;
         if !self.announced {
             self.announced = true;
             // The first frame starts the first window; otherwise the ~1 s of
@@ -247,6 +268,11 @@ impl FrameStats {
                 blur_computed = self.blur_computes,
                 blur_reused = self.blur_reuses,
                 textures_uploaded = self.texture_uploads,
+                pts_ms = self.pts_ms.unwrap_or(-1),
+                vf_fps = format_args!("{:.2}", self.vf_fps),
+                mpv_drop = self.drop_count,
+                mpv_delayed = self.delayed_count,
+                mpv_mistimed = self.mistimed_count,
                 "frame stats: no interval sample this window"
             );
             return;
@@ -269,6 +295,11 @@ impl FrameStats {
             blur_computed = self.blur_computes,
             blur_reused = self.blur_reuses,
             textures_uploaded = self.texture_uploads,
+            pts_ms = self.pts_ms.unwrap_or(-1),
+            vf_fps = format_args!("{:.2}", self.vf_fps),
+            mpv_drop = self.drop_count,
+            mpv_delayed = self.delayed_count,
+            mpv_mistimed = self.mistimed_count,
             "frame stats"
         );
     }
@@ -309,12 +340,17 @@ mod tests {
         let now = Instant::now();
         let mut stats = stats(now);
         let step = Duration::from_millis(16);
-        stats.present(now, Reasons::VIDEO | Reasons::ANIMATION);
+        stats.present(
+            now,
+            Reasons::VIDEO | Reasons::ANIMATION,
+            VideoCounters::default(),
+        );
         stats.present(
             now + step,
             Reasons::VIDEO | Reasons::ANIMATION | Reasons::CLOCK,
+            VideoCounters::default(),
         );
-        stats.present(now + step * 2, Reasons::INPUT);
+        stats.present(now + step * 2, Reasons::INPUT, VideoCounters::default());
         assert_eq!(stats.frames, 3);
         assert_eq!(stats.reason_counts, [2, 2, 1, 1, 0]);
         assert!((Reasons::VIDEO | Reasons::CLOCK).contains(Reasons::CLOCK));
@@ -325,10 +361,49 @@ mod tests {
     fn the_first_present_has_no_interval() {
         let now = Instant::now();
         let mut stats = stats(now);
-        stats.present(now, Reasons::INITIAL);
+        stats.present(now, Reasons::INITIAL, VideoCounters::default());
         assert!(stats.intervals.is_empty());
-        stats.present(now + Duration::from_millis(16), Reasons::VIDEO);
+        stats.present(
+            now + Duration::from_millis(16),
+            Reasons::VIDEO,
+            VideoCounters::default(),
+        );
         assert_eq!(stats.intervals.len(), 1);
         assert!((stats.intervals[0] - 16.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn present_keeps_the_latest_mpv_counters() {
+        // The counters belong to the frame on screen, so a later present in the
+        // same window replaces them; the summary reports the newest.
+        let now = Instant::now();
+        let mut stats = stats(now);
+        stats.present(
+            now,
+            Reasons::VIDEO,
+            VideoCounters {
+                drop_count: 1,
+                delayed_count: 2,
+                mistimed_count: 3,
+                vf_fps: 24.0,
+                pts_ms: Some(40),
+            },
+        );
+        stats.present(
+            now + Duration::from_millis(16),
+            Reasons::VIDEO,
+            VideoCounters {
+                drop_count: 4,
+                delayed_count: 5,
+                mistimed_count: 6,
+                vf_fps: 60.0,
+                pts_ms: Some(56),
+            },
+        );
+        assert_eq!(stats.drop_count, 4);
+        assert_eq!(stats.delayed_count, 5);
+        assert_eq!(stats.mistimed_count, 6);
+        assert!((stats.vf_fps - 60.0).abs() < f64::EPSILON);
+        assert_eq!(stats.pts_ms, Some(56));
     }
 }

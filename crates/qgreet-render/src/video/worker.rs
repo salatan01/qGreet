@@ -16,11 +16,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use glow::HasContext;
-use libmpv2::events::Event as MpvEvent;
+use libmpv2::events::{Event as MpvEvent, PropertyData};
 use libmpv2::render::{
     OpenGLInitParams, RenderContext, RenderParam, RenderParamApiType, mpv_render_update,
 };
-use libmpv2::{EndFileReason, Mpv, mpv_end_file_reason};
+use libmpv2::{EndFileReason, Format, Mpv, mpv_end_file_reason};
 
 use super::{STALL, VideoError, Wakeup, mpv_log_is_debug, progress};
 use crate::audio::Audio;
@@ -31,6 +31,15 @@ pub(super) const CROSSFADE: Duration = Duration::from_millis(200);
 /// The worker wakes at least this often: a slow mpv call only delays the next
 /// video frame, never a UI present.
 const IDLE_WAIT: Duration = Duration::from_millis(2);
+/// `observe_property` ids, so a `PropertyChange` event can be routed without
+/// comparing names.
+const OBS_DWIDTH: u64 = 1;
+const OBS_DHEIGHT: u64 = 2;
+const OBS_PTS: u64 = 3;
+const OBS_DROP: u64 = 4;
+const OBS_DELAYED: u64 = 5;
+const OBS_MISTIMED: u64 = 6;
+const OBS_VF_FPS: u64 = 7;
 /// Keep an outgoing texture published this long after the crossfade ends, so a
 /// frame the UI already read is never deleted underneath it.
 const RETIRE_GRACE: Duration = Duration::from_millis(80);
@@ -88,6 +97,12 @@ pub(super) struct Published {
     /// Playback positions for `a` and `b` in milliseconds (debug trace).
     pub time_ms: Option<i64>,
     pub next_time_ms: Option<i64>,
+    /// mpv's counters for the frame on screen (see `VideoCounters`).
+    pub drop_count: i64,
+    pub delayed_count: i64,
+    pub mistimed_count: i64,
+    pub vf_fps: f64,
+    pub pts_ms: Option<i64>,
 }
 
 pub(super) struct Shared {
@@ -152,6 +167,24 @@ struct Slot {
     dims_dirty: bool,
     pending_publish: bool,
     audio_logged: bool,
+    /// Video size from the observed `dwidth`/`dheight` properties. Reading the
+    /// property directly on the render path blocked for ~200 ms while mpv's
+    /// core was reconfiguring the video chain.
+    video_width: u32,
+    video_height: u32,
+    /// The last `volume`/`mute` written to mpv. The audio tick runs up to 500
+    /// times a second; rewriting identical values takes mpv's core lock for no
+    /// reason.
+    sent_volume: Option<f64>,
+    sent_mute: Option<bool>,
+    /// mpv's own counters, kept up to date by property observations (never a
+    /// blocking read): the frame's pts, dropped/delayed/mistimed frames and the
+    /// decoded frame rate. Logged per rendered frame and per frame-stats window.
+    pts_ms: Option<i64>,
+    drop_count: i64,
+    delayed_count: i64,
+    mistimed_count: i64,
+    vf_fps: f64,
 }
 
 impl Slot {
@@ -218,6 +251,9 @@ struct Worker {
     retire_at: Option<Instant>,
     retire_slot: Option<usize>,
     queued_next: Option<String>,
+    /// The `ao` driver currently written to the slots; `None` until applied.
+    /// Writing `ao` every worker pass reconfigured the audio output constantly.
+    ao_driver: Option<&'static str>,
     shared: Arc<Shared>,
     events: Sender<Event>,
     wakeup: Wakeup,
@@ -231,6 +267,9 @@ struct Worker {
     last_audio_push: Instant,
     max_service_ms: f64,
     slow_services: u64,
+    /// Per-stage durations of the worker pass in flight, reset each pass. Only
+    /// read when a pass is slow, so it stays allocation-free at 500 Hz.
+    trace: Vec<(&'static str, f64)>,
 }
 
 fn get_proc_address(display: &&'static glutin::display::Display, name: &str) -> *mut c_void {
@@ -268,26 +307,39 @@ impl Worker {
         self.last_watchdog = Instant::now();
         loop {
             let started = Instant::now();
+            self.trace.clear();
             let mut quit = false;
             match rx.recv_timeout(IDLE_WAIT) {
                 Ok(Command::Wake) | Err(RecvTimeoutError::Timeout) => {}
                 Ok(command) => quit = self.handle(command),
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            let stage = Instant::now();
             while let Ok(command) = rx.try_recv() {
                 quit |= self.handle(command);
             }
             if quit {
                 break;
             }
+            self.phase("commands", stage);
+            let stage = Instant::now();
             self.poll_playback(Instant::now());
+            self.phase("poll_playback", stage);
+            let stage = Instant::now();
             self.service_slots();
+            self.phase("service_slots", stage);
+            let stage = Instant::now();
             self.poll_publishes();
+            self.phase("poll_publishes", stage);
+            let stage = Instant::now();
             self.maybe_repeat_boundary(Instant::now());
             self.maybe_crossfade(Instant::now());
             self.maybe_retire(Instant::now());
+            self.phase("handover", stage);
+            let stage = Instant::now();
             self.watchdog(Instant::now());
             self.tick_audio(Instant::now());
+            self.phase("audio", stage);
             let ms = started.elapsed().as_secs_f64() * 1000.0;
             if ms > self.max_service_ms {
                 self.max_service_ms = ms;
@@ -298,6 +350,7 @@ impl Worker {
                     service_ms = format_args!("{ms:.1}"),
                     active = ?self.active,
                     incoming = ?self.incoming,
+                    phases = ?self.trace,
                     "mpv worker pass took longer than 33 ms (UI thread unaffected)"
                 );
             }
@@ -308,6 +361,12 @@ impl Worker {
             "mpv worker leaving"
         );
         Ok(())
+    }
+
+    /// Record the duration of one pass stage for the slow-pass warning.
+    fn phase(&mut self, name: &'static str, started: Instant) {
+        self.trace
+            .push((name, started.elapsed().as_secs_f64() * 1000.0));
     }
 
     fn create_slot(&mut self, index: usize) -> Result<bool, GlError> {
@@ -357,30 +416,46 @@ impl Worker {
             init.set_option("audio", "no")?;
             init.set_option("mute", true)?;
             init.set_option("volume", 0i64)?;
-            // Startup and per-frame work: no cache, minimal readahead, the
-            // cheapest scaling path, no debanding/dithering/HDR analysis.
-            init.set_option("cache", false)?;
-            init.set_option("demuxer-readahead-secs", 0.0)?;
-            init.set_option("demuxer-max-bytes", "2MiB")?;
-            init.set_option("demuxer-max-back-bytes", "0")?;
-            init.set_option("profile", "fast")?;
-            init.set_option("scale", "bilinear")?;
-            init.set_option("cscale", "bilinear")?;
-            init.set_option("dscale", "bilinear")?;
-            init.set_option("dither-depth", "no")?;
-            init.set_option("temporal-dither", false)?;
-            init.set_option("deband", false)?;
-            init.set_option("hdr-compute-peak", false)?;
-            init.set_option("vd-lavc-threads", 1i64)?;
-            init.set_option("opengl-early-flush", true)?;
-            // The shader cache lives in the qgreet cache dir, not a user mpv
-            // config (`config=no` must not disable it).
+            // Video pacing: the UI's frame callback is the only present clock,
+            // so resample the picture to the display. Everything else is left
+            // at mpv's defaults (scale/cscale/dscale, dithering, debanding,
+            // HDR analysis, readahead) so playback looks and paces like plain
+            // `mpv`; the greeter must not be the softest player on the machine.
+            init.set_option("video-sync", "display-resample")?;
+            // Shader compile is the biggest first-frame cost. Keep it in a
+            // dedicated, persistent cache so a second player (and later runs)
+            // reuse it, independent of the poster cache.
             init.set_option("gpu-shader-cache", true)?;
             if let Some(dir) = mpv_cache {
                 init.set_option("gpu-shader-cache-dir", dir.to_string_lossy().into_owned())?;
             }
             Ok(())
         })?;
+        // Watch the video size, so the worker sizes its FBO from an event
+        // instead of a `get_property` on the render path (that read blocked the
+        // worker for ~200 ms while mpv reconfigured the video chain).
+        if let Err(error) = mpv.observe_property("dwidth", Format::Int64, OBS_DWIDTH) {
+            tracing::debug!(%error, "mpv rejected the dwidth observation");
+        }
+        if let Err(error) = mpv.observe_property("dheight", Format::Int64, OBS_DHEIGHT) {
+            tracing::debug!(%error, "mpv rejected the dheight observation");
+        }
+        // Playback counters for diagnostics. Observed, not polled: the worker
+        // must never take mpv's core lock on the render path.
+        for (name, format, id) in [
+            // mpv 0.42 has no observable `video-pts`; `time-pos` is the
+            // per-frame content clock it updates for the displayed frame, so
+            // that is the frame timestamp logged and checked for continuity.
+            ("time-pos", Format::Double, OBS_PTS),
+            ("frame-drop-count", Format::Int64, OBS_DROP),
+            ("vo-delayed-frame-count", Format::Int64, OBS_DELAYED),
+            ("mistimed-frame-count", Format::Int64, OBS_MISTIMED),
+            ("estimated-vf-fps", Format::Double, OBS_VF_FPS),
+        ] {
+            if let Err(error) = mpv.observe_property(name, format, id) {
+                tracing::debug!(%error, name, "mpv rejected the counter observation");
+            }
+        }
         let notify = wake_tx.clone();
         mpv.set_wakeup_callback(move || {
             ignore_result(notify.send(Command::Wake));
@@ -453,15 +528,30 @@ impl Worker {
             dims_dirty: true,
             pending_publish: false,
             audio_logged: false,
+            video_width: 0,
+            video_height: 0,
+            sent_volume: None,
+            sent_mute: None,
+            pts_ms: None,
+            drop_count: 0,
+            delayed_count: 0,
+            mistimed_count: 0,
+            vf_fps: 0.0,
         })
     }
 
     fn mpv_cache_dir(&self) -> Option<PathBuf> {
-        self.cache_dir.clone().or_else(|| {
-            std::env::var_os("XDG_CACHE_HOME")
-                .map(PathBuf::from)
-                .map(|dir| dir.join("qgreet/mpv"))
-        })
+        // A dedicated shader-cache directory, independent of the poster cache
+        // (which is only present when posters are enabled). Slot 1 must hit the
+        // same cache slot 0 wrote, whatever the poster setting, or every
+        // hand-over recompiles mpv's shaders inside the worker pass.
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
+        match base {
+            Some(base) => Some(base.join("qgreet/mpv")),
+            None => self.cache_dir.clone(),
+        }
     }
 
     fn handle(&mut self, command: Command) -> bool {
@@ -629,6 +719,10 @@ impl Worker {
             slot.pending_publish = false;
             slot.dims_dirty = true;
             slot.last_progress = Instant::now();
+            // A new file resets mpv's volume; forget what we last sent so the
+            // next audio tick writes the greeter's value again.
+            slot.sent_volume = None;
+            slot.sent_mute = None;
             ignore_result(slot.mpv.set_property("pause", false));
             if let Err(error) = slot.mpv.command("loadfile", &[&path, "replace"]) {
                 tracing::warn!(%error, %path, "mpv rejected the file");
@@ -768,8 +862,9 @@ impl Worker {
         slot.pending_publish = false;
         slot.dims_dirty = true;
         slot.last_progress = Instant::now();
+        slot.sent_volume = None;
+        slot.sent_mute = None;
         ignore_result(slot.mpv.set_property("pause", true));
-        ignore_result(slot.mpv.set_property("mute", true));
         if let Err(error) = slot.mpv.command("loadfile", &[path, "replace"]) {
             tracing::warn!(%error, %path, "mpv rejected the preloaded file");
             slot.failed = true;
@@ -790,6 +885,10 @@ impl Worker {
         let Some(target) = target.filter(|path| !path.is_empty()) else {
             return;
         };
+        // Preload as soon as the supervisor names `next`. The first play of a
+        // slot pays a one-time renderer warm-up (a VAAPI/reconfig pass of
+        // ~190 ms on the reference GPU); doing it here is the earliest it can
+        // happen, so the hitch lands during the entrance rather than mid-video.
         self.ensure_preload(&target);
     }
 
@@ -827,11 +926,15 @@ impl Worker {
     fn service_slots(&mut self) {
         let mut actions = Vec::new();
         for index in 0..2 {
+            let stage = Instant::now();
             self.drain_events(index, &mut actions);
+            self.phase(if index == 0 { "drain0" } else { "drain1" }, stage);
+            let stage = Instant::now();
             let rendered = self
                 .slots
                 .get_mut(index)
                 .map(|slot| render_frame(&self.gl, slot));
+            self.phase(if index == 0 { "render0" } else { "render1" }, stage);
             match rendered {
                 Some(Ok(true)) => {
                     if let Some(slot) = self.slots.get_mut(index).and_then(Option::as_mut) {
@@ -863,13 +966,25 @@ impl Worker {
     }
 
     fn drain_events(&mut self, index: usize, actions: &mut Vec<Action>) {
+        let started = Instant::now();
+        let mut count = 0u32;
         loop {
             let Some(slot) = self.slots.get_mut(index).and_then(Option::as_mut) else {
                 return;
             };
             let Some(event) = slot.mpv.wait_event(0.0) else {
+                let drain_ms = started.elapsed().as_secs_f64() * 1000.0;
+                if drain_ms > 2.0 {
+                    tracing::debug!(
+                        slot = index,
+                        drain_ms = format_args!("{drain_ms:.2}"),
+                        events = count,
+                        "mpv drain"
+                    );
+                }
                 return;
             };
+            count = count.saturating_add(1);
             let now = Instant::now();
             match event {
                 Ok(MpvEvent::StartFile) => slot.last_progress = now,
@@ -881,8 +996,17 @@ impl Worker {
                     // has a fenced frame when the supervisor switches to it.
                     if slot.preloaded && slot.paused && !slot.stepped {
                         slot.stepped = true;
+                        let step = Instant::now();
                         if let Err(error) = slot.mpv.command("frame-step", &[]) {
                             tracing::debug!(%error, slot = index, "mpv rejected frame-step");
+                        }
+                        let step_ms = step.elapsed().as_secs_f64() * 1000.0;
+                        if step_ms > 2.0 {
+                            tracing::debug!(
+                                slot = index,
+                                step_ms = format_args!("{step_ms:.2}"),
+                                "frame-step command returned"
+                            );
                         }
                     }
                 }
@@ -915,6 +1039,38 @@ impl Worker {
                         actions.push(Action::Failed(index, serial, reason));
                     }
                     None => {}
+                },
+                Ok(MpvEvent::PropertyChange {
+                    reply_userdata,
+                    change,
+                    ..
+                }) => match (reply_userdata, change) {
+                    // Sizing information arrives as an event, so the render
+                    // path never blocks on `get_property`.
+                    (OBS_DWIDTH, PropertyData::Int64(value)) => {
+                        let value = u32::try_from(value.max(0)).unwrap_or(0);
+                        if slot.video_width != value {
+                            slot.video_width = value;
+                            slot.dims_dirty = true;
+                        }
+                    }
+                    (OBS_DHEIGHT, PropertyData::Int64(value)) => {
+                        let value = u32::try_from(value.max(0)).unwrap_or(0);
+                        if slot.video_height != value {
+                            slot.video_height = value;
+                            slot.dims_dirty = true;
+                        }
+                    }
+                    (OBS_PTS, PropertyData::Double(value)) if value.is_finite() => {
+                        slot.pts_ms = Some((value * 1000.0).round() as i64);
+                    }
+                    (OBS_DROP, PropertyData::Int64(value)) => slot.drop_count = value,
+                    (OBS_DELAYED, PropertyData::Int64(value)) => slot.delayed_count = value,
+                    (OBS_MISTIMED, PropertyData::Int64(value)) => slot.mistimed_count = value,
+                    (OBS_VF_FPS, PropertyData::Double(value)) if value.is_finite() => {
+                        slot.vf_fps = value;
+                    }
+                    _ => {}
                 },
                 Ok(MpvEvent::LogMessage {
                     prefix,
@@ -1096,6 +1252,11 @@ impl Worker {
         published.serial = active.map_or(0, |slot| slot.serial);
         if let Some(slot) = active {
             published.title = Some(slot.path.clone());
+            published.drop_count = slot.drop_count;
+            published.delayed_count = slot.delayed_count;
+            published.mistimed_count = slot.mistimed_count;
+            published.vf_fps = slot.vf_fps;
+            published.pts_ms = slot.pts_ms;
         }
         published.generation = published.generation.saturating_add(1);
     }
@@ -1152,7 +1313,7 @@ impl Worker {
             .and_then(Option::as_ref)
             .map_or(-1, |slot| slot.time_pos_ms(now));
         if let Some(slot) = self.slots.get_mut(outgoing).and_then(Option::as_mut) {
-            ignore_result(slot.mpv.set_property("mute", true));
+            set_mute(slot, true);
         }
         if let Some(slot) = self.slots.get_mut(incoming).and_then(Option::as_mut) {
             slot.preloaded = false;
@@ -1163,7 +1324,7 @@ impl Worker {
                 slot.started_at = Some(now);
             }
             ignore_result(slot.mpv.set_property("pause", false));
-            ignore_result(slot.mpv.set_property("mute", false));
+            set_mute(slot, false);
         }
         self.handover = false;
         self.crossfade = Some(now);
@@ -1345,7 +1506,7 @@ impl Worker {
             self.set_ao("auto");
             for slot in self.slots.iter_mut().flatten() {
                 ignore_result(slot.mpv.set_property("audio", "auto".to_owned()));
-                ignore_result(slot.mpv.set_property("mute", false));
+                set_mute(slot, false);
                 if let Err(error) = slot.mpv.command("ao-reload", &[]) {
                     tracing::debug!(%error, "mpv could not reload the audio output");
                 }
@@ -1396,15 +1557,20 @@ impl Worker {
                 None if self.active == Some(index) => 1.0,
                 None => 0.0,
             };
-            ignore_result(slot.mpv.set_property("volume", f64::from(volume * gain)));
-            ignore_result(slot.mpv.set_property(
-                "mute",
-                mute || slot.preloaded || slot.paused || !slot.playing || gain <= 0.0,
-            ));
+            let wanted_volume = f64::from(volume * gain);
+            let wanted_mute = mute || slot.preloaded || slot.paused || !slot.playing || gain <= 0.0;
+            set_volume(slot, wanted_volume);
+            set_mute(slot, wanted_mute);
         }
     }
 
     fn set_ao(&mut self, driver: &'static str) {
+        // Applying `ao` reconfigures the audio output, so only do it when the
+        // driver actually changes (the tick used to rewrite it every pass).
+        if self.ao_driver == Some(driver) {
+            return;
+        }
+        self.ao_driver = Some(driver);
         for slot in self.slots.iter_mut().flatten() {
             ignore_result(slot.mpv.set_property("ao", driver.to_owned()));
         }
@@ -1414,6 +1580,23 @@ impl Worker {
         if self.events.send(event).is_ok() {
             self.wakeup.notify();
         }
+    }
+}
+
+/// Write `volume`/`mute` only when they change. The audio tick runs every
+/// worker pass (up to 500 Hz); an unchanged `set_property` still takes mpv's
+/// core lock, which contends with decoding.
+fn set_volume(slot: &mut Slot, volume: f64) {
+    if slot.sent_volume != Some(volume) {
+        slot.sent_volume = Some(volume);
+        ignore_result(slot.mpv.set_property("volume", volume));
+    }
+}
+
+fn set_mute(slot: &mut Slot, mute: bool) {
+    if slot.sent_mute != Some(mute) {
+        slot.sent_mute = Some(mute);
+        ignore_result(slot.mpv.set_property("mute", mute));
     }
 }
 
@@ -1497,12 +1680,25 @@ fn render_frame(gl: &glow::Context, slot: &mut Option<Slot>) -> Result<bool, Vid
     if !slot.frame_ready.swap(false, Ordering::AcqRel) {
         return Ok(false);
     }
+    let update_started = Instant::now();
     let flags = slot.render.update()?;
+    let update_ms = update_started.elapsed().as_secs_f64() * 1000.0;
     if flags & mpv_render_update::Frame == 0 {
         // A spurious wake. Leave it consumed; the next callback re-arms it.
         return Ok(false);
     }
+    if slot.video_width == 0 || slot.video_height == 0 {
+        // mpv has not reported the video size yet (the `dwidth`/`dheight`
+        // observations have not been delivered). Rendering now would size the
+        // FBO from the fallback, downscaling a larger video into it; the UI
+        // would then upscale the result back to the output, a visible softness.
+        // Wait for the observation, which wakes the worker, and retry.
+        slot.frame_ready.store(true, Ordering::Release);
+        return Ok(false);
+    }
+    let fbo_started = Instant::now();
     ensure_fbo(gl, slot)?;
+    let fbo_ms = fbo_started.elapsed().as_secs_f64() * 1000.0;
     let back = 1 - slot.front;
     if slot.fbos.get(back).is_some_and(|fbo| fbo.fence.is_some()) {
         // The previous frame into this buffer is still in flight; skip this
@@ -1521,11 +1717,14 @@ fn render_frame(gl: &glow::Context, slot: &mut Option<Slot>) -> Result<bool, Vid
     let started = Instant::now();
     slot.render
         .render::<c_void>(fbo_id, width as i32, height as i32, true)?;
-    // Tell mpv the frame is on screen; otherwise the update flag never clears
-    // and the worker renders the same frame in a busy loop. The UI presents
-    // this texture on its own clock, which is close enough for pacing.
+    // Tell mpv this frame is on screen. libmpv's render API uses `report_swap`
+    // to release the frame and queue the next one; the documented pattern is to
+    // call it right after `render`. (Deferring it to the compositor's swap was
+    // tried and starved playback: mpv then delivered ~1.3 frames/s, so it must
+    // stay synchronous with the draw.)
     slot.render.report_swap();
     let render_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let fence_started = Instant::now();
     // SAFETY: the worker context is current and owns the fence.
     let fence = unsafe {
         gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)
@@ -1536,12 +1735,21 @@ fn render_frame(gl: &glow::Context, slot: &mut Option<Slot>) -> Result<bool, Vid
     }
     // SAFETY: worker context is current.
     unsafe { gl.flush() };
+    let fence_ms = fence_started.elapsed().as_secs_f64() * 1000.0;
     slot.last_progress = Instant::now();
     tracing::debug!(
         render_ms = format_args!("{render_ms:.2}"),
+        update_ms = format_args!("{update_ms:.2}"),
+        fbo_ms = format_args!("{fbo_ms:.2}"),
+        fence_ms = format_args!("{fence_ms:.2}"),
         width,
         height,
         serial = slot.serial,
+        pts_ms = slot.pts_ms.unwrap_or(-1),
+        vf_fps = format_args!("{:.2}", slot.vf_fps),
+        drop_count = slot.drop_count,
+        delayed_count = slot.delayed_count,
+        mistimed_count = slot.mistimed_count,
         "mpv frame rendered"
     );
     Ok(true)
@@ -1551,18 +1759,11 @@ fn ensure_fbo(gl: &glow::Context, slot: &mut Slot) -> Result<(), VideoError> {
     if !slot.dims_dirty {
         return Ok(());
     }
-    let width = slot
-        .mpv
-        .get_property::<i64>("dwidth")
-        .unwrap_or_default()
-        .max(0) as u32;
-    let height = slot
-        .mpv
-        .get_property::<i64>("dheight")
-        .unwrap_or_default()
-        .max(0) as u32;
-    let (width, height) = if width > 0 && height > 0 {
-        (width, height)
+    // Dimensions come from the `dwidth`/`dheight` observations, never a
+    // blocking `get_property` on this path (it stalled the worker ~200 ms
+    // while mpv reconfigured the video chain).
+    let (width, height) = if slot.video_width > 0 && slot.video_height > 0 {
+        (slot.video_width, slot.video_height)
     } else {
         (1280, 720)
     };
@@ -1646,6 +1847,7 @@ pub(super) fn spawn(
                 retire_at: None,
                 retire_slot: None,
                 queued_next: None,
+                ao_driver: None,
                 shared,
                 events: events.clone(),
                 wakeup,
@@ -1659,6 +1861,7 @@ pub(super) fn spawn(
                 last_audio_push: Instant::now(),
                 max_service_ms: 0.0,
                 slow_services: 0,
+                trace: Vec::new(),
             };
             let events = worker.events.clone();
             let wakeup = worker.wakeup.clone();

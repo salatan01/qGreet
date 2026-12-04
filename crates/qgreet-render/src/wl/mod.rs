@@ -1861,7 +1861,11 @@ impl State {
 
         if record_stats && let Some(now) = presented {
             self.stats.set_refresh_hz(self.refresh_hz());
-            self.stats.present(now, reasons);
+            let counters = self
+                .video
+                .as_ref()
+                .map_or_else(video::VideoCounters::default, Video::counters);
+            self.stats.present(now, reasons, counters);
         }
 
         if creation_failed {

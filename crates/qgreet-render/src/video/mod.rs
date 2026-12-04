@@ -129,6 +129,24 @@ pub(crate) struct Frames {
     pub crossfading: bool,
 }
 
+/// mpv's own playback counters for the frame currently on screen, copied out of
+/// `Published`. Read only for logging/diagnostics: they come from observed
+/// properties (`observe_property`), so the worker never blocks mpv's core to
+/// fetch them. `pts_ms` is `None` until the first frame reports a timestamp.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct VideoCounters {
+    /// Frames mpv dropped to keep sync (`frame-drop-count`).
+    pub drop_count: i64,
+    /// Frames the renderer was late for (`vo-delayed-frame-count`).
+    pub delayed_count: i64,
+    /// Frames shown at a time that missed the display (`mistimed-frame-count`).
+    pub mistimed_count: i64,
+    /// mpv's estimate of the video's decoded frame rate.
+    pub vf_fps: f64,
+    /// Presentation timestamp of the displayed frame, in milliseconds.
+    pub pts_ms: Option<i64>,
+}
+
 /// The poster capture readback, one per video, dropped after the write starts.
 struct Capture {
     path: PathBuf,
@@ -279,6 +297,19 @@ impl Video {
     /// True while the crossfade still needs frames (and therefore redraws).
     pub(crate) fn crossfading(&self, now: Instant) -> bool {
         self.frames(now).crossfading
+    }
+
+    /// mpv's counters for the displayed frame, for the frame-stats line. These
+    /// are the last values observed by the worker; the call never blocks.
+    pub(crate) fn counters(&self) -> VideoCounters {
+        let published = self.published();
+        VideoCounters {
+            drop_count: published.drop_count,
+            delayed_count: published.delayed_count,
+            mistimed_count: published.mistimed_count,
+            vf_fps: published.vf_fps,
+            pts_ms: published.pts_ms,
+        }
     }
 
     /// The first published texture, for `has_video` checks and the poster.
