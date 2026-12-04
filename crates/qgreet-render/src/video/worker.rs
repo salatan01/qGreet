@@ -31,6 +31,10 @@ pub(super) const CROSSFADE: Duration = Duration::from_millis(200);
 /// The worker wakes at least this often: a slow mpv call only delays the next
 /// video frame, never a UI present.
 const IDLE_WAIT: Duration = Duration::from_millis(2);
+/// Most mpv events processed per slot per worker pass. mpv can emit hundreds of
+/// video-chain log events at once on a slow start; draining them all in one
+/// pass stalls the picture, so the remainder is left for the next pass.
+const MAX_EVENTS_PER_DRAIN: u32 = 64;
 /// `observe_property` ids, so a `PropertyChange` event can be routed without
 /// comparing names.
 const OBS_DWIDTH: u64 = 1;
@@ -40,6 +44,18 @@ const OBS_DROP: u64 = 4;
 const OBS_DELAYED: u64 = 5;
 const OBS_MISTIMED: u64 = 6;
 const OBS_VF_FPS: u64 = 7;
+const OBS_DURATION: u64 = 8;
+const OBS_HWDEC: u64 = 9;
+const OBS_PAUSE: u64 = 10;
+const OBS_VPW: u64 = 11;
+const OBS_VPH: u64 = 12;
+/// `reply_userdata` of the async command the worker issues, kept out of the
+/// observation-id space: the paused preload's priming `seek 0.001 exact`.
+const PRELOAD_SEEK_REPLY: u64 = 1002;
+/// Wait between priming attempts: an async command issued while mpv is still
+/// replacing the file is rejected (`Raw(-12)`), so a rejected prime is retried
+/// on a later pass instead of being dropped.
+const PRIME_RETRY: Duration = Duration::from_millis(250);
 /// Keep an outgoing texture published this long after the crossfade ends, so a
 /// frame the UI already read is never deleted underneath it.
 const RETIRE_GRACE: Duration = Duration::from_millis(80);
@@ -142,12 +158,12 @@ struct Slot {
     /// The file the supervisor wants after this one, used when the last play
     /// of this file is about to end.
     next: Option<String>,
-    /// mpv's reported duration, read once the file is actually playing.
+    /// mpv's reported duration, from the `duration` observation. Never read
+    /// with `get_property`: that stalls while mpv reconfigures the video chain.
     duration: Option<f64>,
     /// When the current play started; the position is derived from this clock
-    /// instead of polling mpv. Property calls on a paused preload can stop its
-    /// `frame-step` from producing the first fenced frame, so the only property
-    /// the worker reads while a slot plays is `duration`, once.
+    /// instead of polling mpv. The worker reads no mpv property on its loop at
+    /// all: every value it needs arrives as an observation.
     started_at: Option<Instant>,
     playing: bool,
     started: bool,
@@ -160,18 +176,30 @@ struct Slot {
     /// A `Started` event is withheld until a real serial arrives.
     awaiting_serial: bool,
     paused: bool,
-    /// A paused preload was advanced one frame so its first frame exists
-    /// before the supervisor asks for it.
-    stepped: bool,
+    /// Earliest time the paused preload may try its priming seek again.
+    next_prime_at: Instant,
+    /// The preload seek has not been answered yet. It is the only async
+    /// command the worker issues, so a failed reply while it is set is that
+    /// command being rejected, not a playback failure.
+    seek_pending: bool,
     last_progress: Instant,
     dims_dirty: bool,
     pending_publish: bool,
-    audio_logged: bool,
+    /// The decoder was logged once for this play, from the observed
+    /// `hwdec-current` value.
+    hwdec_logged: bool,
     /// Video size from the observed `dwidth`/`dheight` properties. Reading the
     /// property directly on the render path blocked for ~200 ms while mpv's
     /// core was reconfiguring the video chain.
     video_width: u32,
     video_height: u32,
+    /// The coded size from `video-params/w` and `video-params/h`. For a paused
+    /// preload mpv reports these early but `dwidth`/`dheight` only once the
+    /// video chain is configured, which a paused player never does on the
+    /// software rasteriser. They are the fallback that lets the preload's
+    /// first frame be rendered at all.
+    param_width: u32,
+    param_height: u32,
     /// The last `volume`/`mute` written to mpv. The audio tick runs up to 500
     /// times a second; rewriting identical values takes mpv's core lock for no
     /// reason.
@@ -193,10 +221,15 @@ impl Slot {
         more_plays(self.loops, self.plays_done)
     }
 
-    /// Position of the current play in ms, from the worker's own start clock.
-    /// A paused preload is held on the file's first frame; an unknown slot
-    /// reports `-1`.
+    /// Position of the current play in ms: mpv's own `time-pos` when it has
+    /// reported one, otherwise the worker's start clock. The wall clock starts
+    /// before mpv has buffered, so it lags the media by the buffering time; the
+    /// boundary and the UI must follow the media, not the worker. A paused
+    /// preload is held on the file's first frame; an unknown slot reports `-1`.
     fn time_pos_ms(&self, now: Instant) -> i64 {
+        if let Some(pts_ms) = self.pts_ms {
+            return pts_ms.max(0);
+        }
         if let Some(started_at) = self.started_at {
             return now.saturating_duration_since(started_at).as_millis() as i64;
         }
@@ -263,7 +296,6 @@ struct Worker {
     hwdec: String,
     last_published: Option<Instant>,
     last_watchdog: Instant,
-    last_pos_poll: Instant,
     last_audio_push: Instant,
     max_service_ms: f64,
     slow_services: u64,
@@ -323,12 +355,10 @@ impl Worker {
             }
             self.phase("commands", stage);
             let stage = Instant::now();
-            self.poll_playback(Instant::now());
-            self.phase("poll_playback", stage);
-            let stage = Instant::now();
             self.service_slots();
             self.phase("service_slots", stage);
             let stage = Instant::now();
+            self.prime_preloads(Instant::now());
             self.poll_publishes();
             self.phase("poll_publishes", stage);
             let stage = Instant::now();
@@ -344,14 +374,26 @@ impl Worker {
             if ms > self.max_service_ms {
                 self.max_service_ms = ms;
             }
-            if ms > 33.0 {
+            // A pass that overruns two video frame intervals has fallen behind
+            // the content. The interval comes from mpv's own per-file fps
+            // estimate, never a hard-coded rate; until mpv reports one there is
+            // nothing to compare against, so early passes are not flagged.
+            let fps = self
+                .slots
+                .iter()
+                .flatten()
+                .map(|slot| slot.vf_fps)
+                .fold(0.0_f64, f64::max);
+            let budget_ms = if fps > 0.0 { 2000.0 / fps } else { 0.0 };
+            if budget_ms > 0.0 && ms > budget_ms {
                 self.slow_services = self.slow_services.saturating_add(1);
                 tracing::warn!(
                     service_ms = format_args!("{ms:.1}"),
+                    budget_ms = format_args!("{budget_ms:.1}"),
                     active = ?self.active,
                     incoming = ?self.incoming,
                     phases = ?self.trace,
-                    "mpv worker pass took longer than 33 ms (UI thread unaffected)"
+                    "mpv worker pass overran the frame budget (UI thread unaffected)"
                 );
             }
         }
@@ -451,6 +493,13 @@ impl Worker {
             ("vo-delayed-frame-count", Format::Int64, OBS_DELAYED),
             ("mistimed-frame-count", Format::Int64, OBS_MISTIMED),
             ("estimated-vf-fps", Format::Double, OBS_VF_FPS),
+            ("duration", Format::Double, OBS_DURATION),
+            // The decoder actually in use, logged once per play. Observed so
+            // the worker never takes mpv's core lock to read it.
+            ("hwdec-current", Format::String, OBS_HWDEC),
+            ("pause", Format::Flag, OBS_PAUSE),
+            ("video-params/w", Format::Int64, OBS_VPW),
+            ("video-params/h", Format::Int64, OBS_VPH),
         ] {
             if let Err(error) = mpv.observe_property(name, format, id) {
                 tracing::debug!(%error, name, "mpv rejected the counter observation");
@@ -461,11 +510,26 @@ impl Worker {
             ignore_result(notify.send(Command::Wake));
         });
 
+        // mpv's log traffic arrives as worker events, and the worker also
+        // renders on this thread: forwarding a flood of decoder debug logs
+        // stalls the picture. Request only what is needed. `warn` keeps real
+        // problems visible without the chatter; set `QGREET_MPV_LOG=debug`
+        // (or `v`/`trace`/`info`/`status`/`error`/`no`) for a diagnostic run.
+        let level: &std::ffi::CStr = match std::env::var("QGREET_MPV_LOG").as_deref() {
+            Ok("v") => c"v",
+            Ok("debug") => c"debug",
+            Ok("trace") => c"trace",
+            Ok("info") => c"info",
+            Ok("status") => c"status",
+            Ok("error") => c"error",
+            Ok("no") => c"no",
+            _ => c"warn",
+        };
         // SAFETY: `mpv.ctx` is the live handle owned by `mpv` until process
-        // exit, and `c"debug"` is a valid NUL-terminated string.
+        // exit, and `level` is a valid NUL-terminated string.
         let requested =
-            unsafe { libmpv2_sys::mpv_request_log_messages(mpv.ctx.as_ptr(), c"debug".as_ptr()) };
-        tracing::debug!(code = requested, "requested mpv debug log messages");
+            unsafe { libmpv2_sys::mpv_request_log_messages(mpv.ctx.as_ptr(), level.as_ptr()) };
+        tracing::debug!(code = requested, level = %level.to_string_lossy(), "requested mpv log messages");
 
         let mpv: &'static Mpv = Box::leak(Box::new(mpv));
         let display = self.display;
@@ -523,13 +587,16 @@ impl Worker {
             primed: false,
             awaiting_serial: false,
             paused: false,
-            stepped: false,
+            next_prime_at: Instant::now(),
+            seek_pending: false,
             last_progress: Instant::now(),
             dims_dirty: true,
             pending_publish: false,
-            audio_logged: false,
+            hwdec_logged: false,
             video_width: 0,
             video_height: 0,
+            param_width: 0,
+            param_height: 0,
             sent_volume: None,
             sent_mute: None,
             pts_ms: None,
@@ -629,6 +696,8 @@ impl Worker {
             slot.preloaded = false;
             slot.primed = true;
             slot.awaiting_serial = true;
+            slot.seek_pending = false;
+            slot.pts_ms = None;
             ignore_result(slot.mpv.set_property("pause", false));
             if let Err(error) = slot.mpv.command("loadfile", &[&path, "replace"]) {
                 tracing::warn!(%error, %path, "mpv rejected the primed file");
@@ -689,15 +758,28 @@ impl Worker {
         }
         if let Some(slot) = self.slots.get_mut(target).and_then(Option::as_mut) {
             if slot.playing {
+                let stop_started = Instant::now();
+
                 ignore_result(slot.mpv.command("stop", &[]));
+
+                let stop_ms = stop_started.elapsed().as_secs_f64() * 1000.0;
+
+                if stop_ms > 2.0 {
+                    tracing::debug!(
+                        slot = target,
+                        stop_ms = format_args!("{stop_ms:.2}"),
+                        "mpv preload stop"
+                    );
+                }
             }
-            if let Some(fence) = slot
-                .fbos
-                .get_mut(slot.front)
-                .and_then(|fbo| fbo.fence.take())
-            {
-                // SAFETY: worker context is current and the fence is ours.
-                unsafe { self.gl.delete_sync(fence) };
+            // Clear both fence slots: the slot may have been used before, and a
+            // stale fence left on the buffer `render_frame` is about to write
+            // would make it refuse that buffer for ever.
+            for fbo in &mut slot.fbos {
+                if let Some(fence) = fbo.fence.take() {
+                    // SAFETY: worker context is current and the fence is ours.
+                    unsafe { self.gl.delete_sync(fence) };
+                }
             }
             slot.path = path.clone();
             slot.serial = serial;
@@ -714,11 +796,13 @@ impl Worker {
             slot.primed = false;
             slot.awaiting_serial = false;
             slot.paused = false;
-            slot.stepped = false;
+            slot.seek_pending = false;
             slot.has_frame = false;
             slot.pending_publish = false;
+            slot.hwdec_logged = false;
             slot.dims_dirty = true;
             slot.last_progress = Instant::now();
+            slot.pts_ms = None;
             // A new file resets mpv's volume; forget what we last sent so the
             // next audio tick writes the greeter's value again.
             slot.sent_volume = None;
@@ -777,6 +861,7 @@ impl Worker {
                 // it runs. Keep the outgoing frame published until the
                 // incoming one has a fenced frame, so a change is never empty.
                 slot.paused = false;
+                slot.last_progress = Instant::now();
                 ignore_result(slot.mpv.set_property("pause", false));
                 if slot.started_at.is_none() {
                     slot.started_at = Some(Instant::now());
@@ -827,15 +912,25 @@ impl Worker {
             return;
         };
         if slot.playing {
+            let stop_started = Instant::now();
+
             ignore_result(slot.mpv.command("stop", &[]));
+
+            let stop_ms = stop_started.elapsed().as_secs_f64() * 1000.0;
+
+            if stop_ms > 2.0 {
+                tracing::debug!(
+                    slot = index,
+                    stop_ms = format_args!("{stop_ms:.2}"),
+                    "mpv preload stop"
+                );
+            }
         }
-        if let Some(fence) = slot
-            .fbos
-            .get_mut(slot.front)
-            .and_then(|fbo| fbo.fence.take())
-        {
-            // SAFETY: worker context is current and the fence is ours.
-            unsafe { self.gl.delete_sync(fence) };
+        for fbo in &mut slot.fbos {
+            if let Some(fence) = fbo.fence.take() {
+                // SAFETY: worker context is current and the fence is ours.
+                unsafe { self.gl.delete_sync(fence) };
+            }
         }
         tracing::debug!(slot = index, %path, "preloading the next video");
         // Reserve the slot: the supervisor's `play` adopts it, or end-of-file
@@ -857,17 +952,76 @@ impl Worker {
         slot.primed = false;
         slot.awaiting_serial = true;
         slot.paused = true;
-        slot.stepped = false;
+        slot.next_prime_at = Instant::now() + PRIME_RETRY;
+        slot.seek_pending = false;
         slot.has_frame = false;
         slot.pending_publish = false;
+        slot.hwdec_logged = false;
         slot.dims_dirty = true;
         slot.last_progress = Instant::now();
+        slot.pts_ms = None;
+        // Arm the first `render.update()` for the new file. mpv's render
+        // callback only fires when there is a frame; a reused slot left the
+        // flag consumed, so without this the new file's first frame would not
+        // be drawn.
+        slot.frame_ready.store(true, Ordering::Release);
         slot.sent_volume = None;
         slot.sent_mute = None;
         ignore_result(slot.mpv.set_property("pause", true));
-        if let Err(error) = slot.mpv.command("loadfile", &[path, "replace"]) {
+        // `pause=yes` is a per-file option: the file is loaded paused, so no
+        // post-load `set_property("pause", true)` is needed. That setter is
+        // synchronous and waits for mpv to finish the file reconfigure, which
+        // blocked the worker for ~200 ms (measured) while the outgoing video
+        // was playing.
+        // The options argument is the fourth: `loadfile <url> <flags> <index>
+        // <options>`.
+        let load_started = Instant::now();
+        let load_result = slot
+            .mpv
+            .command("loadfile", &[path, "replace", "-1", "pause=yes"]);
+        let load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
+        if load_ms > 2.0 {
+            tracing::debug!(
+                slot = index,
+                load_ms = format_args!("{load_ms:.2}"),
+                "mpv preload loadfile"
+            );
+        }
+        if let Err(error) = load_result {
             tracing::warn!(%error, %path, "mpv rejected the preloaded file");
             slot.failed = true;
+        }
+    }
+
+    /// Prime a paused preload until it has a frame.
+    ///
+    /// A paused player does not reliably decode its first frame: on the
+    /// software rasteriser mpv sometimes never configures the video chain for a
+    /// paused file, so `dwidth` stays 0 and no frame is ever delivered (the
+    /// frame is what the hand-over blends from). A `seek 0.001 exact` asks mpv
+    /// to decode and deliver frame 0. It is asynchronous — the synchronous form
+    /// waited for the whole chain reconfigure (~200 ms) while the outgoing
+    /// video was playing — and issuing it straight from `FileLoaded` raced with
+    /// mpv replacing the file (`Raw(-12)`), so it is issued here a
+    /// `PRIME_RETRY` after the load settles and retried until a frame lands.
+    /// The target is a hair past zero rather than zero: a seek to the position
+    /// the player is already at is a silent no-op, and 1 ms is still inside
+    /// frame 0 at any real rate.
+    fn prime_preloads(&mut self, now: Instant) {
+        for index in 0..2 {
+            let Some(slot) = self.slots.get_mut(index).and_then(Option::as_mut) else {
+                continue;
+            };
+            if !slot.preloaded || !slot.paused || slot.has_frame || slot.seek_pending {
+                continue;
+            }
+            if now < slot.next_prime_at {
+                continue;
+            }
+            slot.next_prime_at = now + PRIME_RETRY;
+            slot.seek_pending = true;
+            tracing::debug!(slot = index, "priming the paused preload");
+            request_preload_rewind(slot);
         }
     }
 
@@ -930,10 +1084,13 @@ impl Worker {
             self.drain_events(index, &mut actions);
             self.phase(if index == 0 { "drain0" } else { "drain1" }, stage);
             let stage = Instant::now();
+            // A slot is on screen when it is the active play or still fading
+            // out; only then must its texture not be replaced under the UI.
+            let visible = self.active == Some(index) || self.retire_slot == Some(index);
             let rendered = self
                 .slots
                 .get_mut(index)
-                .map(|slot| render_frame(&self.gl, slot));
+                .map(|slot| render_frame(&self.gl, slot, index, visible));
             self.phase(if index == 0 { "render0" } else { "render1" }, stage);
             match rendered {
                 Some(Ok(true)) => {
@@ -969,6 +1126,20 @@ impl Worker {
         let started = Instant::now();
         let mut count = 0u32;
         loop {
+            if count >= MAX_EVENTS_PER_DRAIN {
+                // A burst (mpv's own video-chain logs, or a backlog of
+                // per-frame `time-pos` changes) can be hundreds of events.
+                // Processing them all in one pass would stall the worker (and
+                // the picture) for as long as they take. Stop here *before*
+                // taking the next event, so nothing is dropped; the next pass
+                // drains the rest, and the frame path still runs.
+                tracing::debug!(
+                    slot = index,
+                    events = count,
+                    "mpv drain hit its per-pass cap"
+                );
+                return;
+            }
             let Some(slot) = self.slots.get_mut(index).and_then(Option::as_mut) else {
                 return;
             };
@@ -991,24 +1162,6 @@ impl Worker {
                 Ok(MpvEvent::FileLoaded) | Ok(MpvEvent::VideoReconfig) => {
                     slot.dims_dirty = true;
                     slot.last_progress = now;
-                    // A paused player does not decode until something asks
-                    // for a frame. Step one now so the preloaded slot already
-                    // has a fenced frame when the supervisor switches to it.
-                    if slot.preloaded && slot.paused && !slot.stepped {
-                        slot.stepped = true;
-                        let step = Instant::now();
-                        if let Err(error) = slot.mpv.command("frame-step", &[]) {
-                            tracing::debug!(%error, slot = index, "mpv rejected frame-step");
-                        }
-                        let step_ms = step.elapsed().as_secs_f64() * 1000.0;
-                        if step_ms > 2.0 {
-                            tracing::debug!(
-                                slot = index,
-                                step_ms = format_args!("{step_ms:.2}"),
-                                "frame-step command returned"
-                            );
-                        }
-                    }
                 }
                 Ok(MpvEvent::PlaybackRestart) => {
                     slot.last_progress = now;
@@ -1021,14 +1174,11 @@ impl Worker {
                         if slot.awaiting_serial {
                             tracing::debug!(slot = index, "playback restarted before its serial");
                         } else {
-                            if !slot.audio_logged {
-                                slot.audio_logged = true;
-                                if let Ok(current) =
-                                    slot.mpv.get_property::<String>("hwdec-current")
-                                {
-                                    tracing::info!(hwdec = %current, "video decoding");
-                                }
-                            }
+                            // The decoder in use is logged from the
+                            // `hwdec-current` observation when it arrives; the
+                            // worker never reads a property here (that read
+                            // blocked the pass for ~200 ms while mpv
+                            // reconfigured the chain).
                             actions.push(Action::Started(slot.serial));
                         }
                     }
@@ -1070,6 +1220,26 @@ impl Worker {
                     (OBS_VF_FPS, PropertyData::Double(value)) if value.is_finite() => {
                         slot.vf_fps = value;
                     }
+                    (OBS_DURATION, PropertyData::Double(value))
+                        if value.is_finite() && value > 0.0 =>
+                    {
+                        slot.duration = Some(value);
+                    }
+                    (OBS_PAUSE, PropertyData::Flag(value)) => {
+                        tracing::debug!(slot = index, pause = value, "mpv pause changed");
+                    }
+                    (OBS_VPW, PropertyData::Int64(value)) => {
+                        slot.param_width = u32::try_from(value.max(0)).unwrap_or(0);
+                        slot.dims_dirty = true;
+                    }
+                    (OBS_VPH, PropertyData::Int64(value)) => {
+                        slot.param_height = u32::try_from(value.max(0)).unwrap_or(0);
+                        slot.dims_dirty = true;
+                    }
+                    (OBS_HWDEC, PropertyData::Str(value)) if !slot.hwdec_logged => {
+                        slot.hwdec_logged = true;
+                        tracing::info!(slot = index, hwdec = value, "video decoding");
+                    }
                     _ => {}
                 },
                 Ok(MpvEvent::LogMessage {
@@ -1084,16 +1254,26 @@ impl Worker {
                         tracing::trace!(slot = index, prefix, level, text, "mpv log");
                     }
                 }
+                Ok(MpvEvent::CommandReply(PRELOAD_SEEK_REPLY)) => {
+                    slot.seek_pending = false;
+                }
                 Ok(MpvEvent::Shutdown) => tracing::debug!(slot = index, "mpv shut down"),
                 Ok(other) => tracing::trace!(slot = index, event = ?other, "mpv event"),
                 Err(error) => {
-                    tracing::warn!(slot = index, %error, "mpv event error");
-                    if slot.playing {
-                        actions.push(Action::Failed(
-                            index,
-                            slot.serial,
-                            format!("mpv event error: {error}"),
-                        ));
+                    // A rejected preload seek is not a playback failure: the
+                    // prime is retried on a later pass.
+                    if slot.seek_pending {
+                        slot.seek_pending = false;
+                        tracing::debug!(slot = index, %error, "mpv rejected the preload priming seek");
+                    } else {
+                        tracing::warn!(slot = index, %error, "mpv event error");
+                        if slot.playing {
+                            actions.push(Action::Failed(
+                                index,
+                                slot.serial,
+                                format!("mpv event error: {error}"),
+                            ));
+                        }
                     }
                 }
             }
@@ -1318,6 +1498,11 @@ impl Worker {
         if let Some(slot) = self.slots.get_mut(incoming).and_then(Option::as_mut) {
             slot.preloaded = false;
             slot.paused = false;
+            slot.seek_pending = false;
+            // A paused preload makes no frames; its `last_progress` is as old
+            // as the load. Starting it now is not a stall, so the watchdog
+            // must not count the preload wait against it.
+            slot.last_progress = now;
             if slot.started_at.is_none() {
                 // The replay (or hand-over) starts moving now, at its first
                 // frame; its position clock runs from here.
@@ -1350,28 +1535,6 @@ impl Worker {
         self.preload_upcoming(incoming);
     }
 
-    /// Read the playing file's duration once so the worker can start the
-    /// overlap before end-of-file instead of reacting to `END_FILE` after the
-    /// picture has stopped. The position itself comes from `started_at`, so no
-    /// other property is polled (a paused preload must be left alone).
-    fn poll_playback(&mut self, now: Instant) {
-        if now.saturating_duration_since(self.last_pos_poll) < Duration::from_millis(10) {
-            return;
-        }
-        self.last_pos_poll = now;
-        for slot in self.slots.iter_mut().flatten() {
-            if !slot.playing || slot.preloaded || slot.paused || slot.duration.is_some() {
-                continue;
-            }
-            if let Ok(duration) = slot.mpv.get_property::<f64>("duration")
-                && duration.is_finite()
-                && duration > 0.0
-            {
-                slot.duration = Some(duration);
-            }
-        }
-    }
-
     /// Start the next play or the next file `CROSSFADE` before the current
     /// play ends, while both videos are still moving. If the duration is
     /// unknown the end-of-file path in `after_ended` is the fallback.
@@ -1391,9 +1554,13 @@ impl Worker {
         if !slot.playing || slot.preloaded || slot.paused || slot.ended || slot.failed {
             return;
         }
-        let position = slot
-            .started_at
-            .map(|started_at| now.saturating_duration_since(started_at).as_secs_f64());
+        // mpv's media clock (its observed `time-pos`) is the position the
+        // boundary must use; the wall clock starts before mpv has buffered and
+        // would start the crossfade late. `time_pos_ms` prefers it.
+        let position = match slot.time_pos_ms(now) {
+            ms if ms >= 0 => Some(ms as f64 / 1000.0),
+            _ => None,
+        };
         // Unknown duration or start: no early boundary, the end-of-file path in
         // `after_ended` does the hand-over instead.
         let Some(remaining) = boundary_remaining(slot.duration, position) else {
@@ -1409,12 +1576,23 @@ impl Worker {
                     .get(incoming)
                     .and_then(Option::as_ref)
                     .map_or("", |incoming| incoming.path.as_str());
+        let has_frame = self
+            .slots
+            .get(incoming)
+            .and_then(Option::as_ref)
+            .is_some_and(|slot| slot.has_frame);
+        if !has_frame {
+            // A hardware decoder does not decode a paused player on demand: a
+            // seek is answered but yields no frame, so the preload can still be
+            // frameless at the boundary. Unpausing is the one reliable ask; the
+            // first frame follows within a frame or two and is what this
+            // hand-over blends from.
+            self.kick_incoming(now);
+            return;
+        }
         let Some(incoming_slot) = self.slots.get(incoming).and_then(Option::as_ref) else {
             return;
         };
-        if !incoming_slot.has_frame {
-            return;
-        }
         tracing::info!(
             active,
             incoming,
@@ -1442,7 +1620,43 @@ impl Worker {
             .is_some_and(|slot| slot.has_frame)
         {
             self.start_crossfade(incoming, now);
+        } else {
+            // The hand-over is due but the incoming has no frame yet; force the
+            // decoder to produce one rather than hold the outgoing frame for
+            // ever.
+            self.kick_incoming(now);
         }
+    }
+
+    /// Make the incoming preload produce a frame.
+    ///
+    /// A hardware decoder (VAAPI) does not decode a paused libmpv player on
+    /// demand: `seek` and `frame-step` are both answered without a frame
+    /// arriving, so a preload can reach the hand-over frameless and hold the
+    /// outgoing picture for ever. Unpausing is the one reliable ask. The player
+    /// is still `preloaded`, so the audio tick keeps it muted, and the first
+    /// frame lands within a frame or two, in time for the hand-over to blend.
+    fn kick_incoming(&mut self, now: Instant) {
+        let Some(incoming) = self.incoming else {
+            return;
+        };
+        let Some(slot) = self.slots.get_mut(incoming).and_then(Option::as_mut) else {
+            return;
+        };
+        if !slot.preloaded || !slot.paused || slot.has_frame {
+            return;
+        }
+        slot.paused = false;
+        slot.seek_pending = false;
+        slot.last_progress = now;
+        if slot.started_at.is_none() {
+            slot.started_at = Some(now);
+        }
+        ignore_result(slot.mpv.set_property("pause", false));
+        tracing::debug!(
+            slot = incoming,
+            "unpausing the preload to force its first frame"
+        );
     }
 
     fn maybe_retire(&mut self, now: Instant) {
@@ -1458,10 +1672,40 @@ impl Worker {
         self.retire_at = None;
         self.crossfade = None;
         self.handover = false;
+        // The outgoing slot is about to be replaced. If its file reached the
+        // end while this thread was busy inside a long render, mpv's `EndFile`
+        // can be superseded by the replacing `loadfile` and never reach the
+        // event loop. The supervisor would then never hear that this serial
+        // ended and the greeter would hold the last frame for ever (observed
+        // on the software rasteriser, whose frames can take ~700 ms). Report
+        // the end here instead. A repeat keeps its serial (the incoming slot
+        // already carries it), so only a serial that nothing continues is
+        // reported, and only once.
+        let active_serial = self
+            .active
+            .and_then(|active| self.slots.get(active))
+            .and_then(Option::as_ref)
+            .map(|slot| slot.serial);
+        let ended_serial = self
+            .slots
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|slot| {
+                retired_serial_to_report(slot.serial, slot.ended, slot.more_plays(), active_serial)
+            });
+        if let Some(serial) = ended_serial {
+            if let Some(slot) = self.slots.get_mut(index).and_then(Option::as_mut) {
+                slot.ended = true;
+            }
+            tracing::debug!(slot = index, serial, "reporting the retired play's end");
+            self.send(Event::Ended(serial));
+        }
         if self.active != Some(index)
             && let Some(slot) = self.slots.get_mut(index).and_then(Option::as_mut)
         {
-            ignore_result(slot.mpv.command("stop", &[]));
+            // No explicit `stop`: the preload below replaces the file, and an
+            // async stop could land after that `loadfile` and kill the new
+            // one (observed as a repeat that never produced a frame).
             slot.playing = false;
             slot.has_frame = false;
             slot.pending_publish = false;
@@ -1606,6 +1850,27 @@ fn more_plays(loops: u32, plays_done: u32) -> bool {
     loops == 0 || plays_done.saturating_add(1) < loops
 }
 
+/// The serial a retiring slot must report because mpv's own end-of-file event
+/// was lost, or `None` when nothing needs to be reported.
+///
+/// A slot is retired a crossfade after its last frame, while this thread may
+/// still be inside a long render; the replacing `loadfile` can then swallow the
+/// queued `EndFile`, leaving the supervisor with no `ended` and the greeter
+/// holding the last frame for ever. A serial that a repeat continues (the
+/// incoming slot already carries it), a serial that already reported its end,
+/// and the never-adopted serial 0 need nothing.
+fn retired_serial_to_report(
+    serial: u64,
+    ended: bool,
+    more_plays: bool,
+    active_serial: Option<u64>,
+) -> Option<u64> {
+    if serial == 0 || ended || more_plays || active_serial == Some(serial) {
+        return None;
+    }
+    Some(serial)
+}
+
 /// Equal-power crossfade gains `(outgoing, incoming)` at `mix` in `[0, 1]`.
 /// `out^2 + in^2 == 1`, so the summed power never dips or doubles at the seam.
 fn crossfade_gains(mix: f32) -> (f32, f32) {
@@ -1665,12 +1930,42 @@ fn end_file(slot: &mut Slot, reason: EndFileReason) -> Option<End> {
     }
 }
 
+/// Queue `seek 0.001 exact` on the paused preload without blocking the worker.
+fn request_preload_rewind(slot: &mut Slot) {
+    // SAFETY: `slot.mpv` is a live handle (each slot's handle is leaked until
+    // process exit), `args` is a valid NULL-terminated array of static C
+    // strings, and mpv parses and copies the arguments during the call.
+    let args = [
+        c"seek".as_ptr(),
+        c"0.001".as_ptr(),
+        c"absolute".as_ptr(),
+        c"exact".as_ptr(),
+        std::ptr::null(),
+    ];
+    let code = unsafe {
+        libmpv2_sys::mpv_command_async(
+            slot.mpv.ctx.as_ptr(),
+            PRELOAD_SEEK_REPLY,
+            args.as_ptr().cast_mut(),
+        )
+    };
+    if code < 0 {
+        slot.seek_pending = false;
+        tracing::debug!(code, "mpv rejected the async preload priming seek");
+    }
+}
+
 enum End {
     Ended(u64),
     Failed(u64, String),
 }
 
-fn render_frame(gl: &glow::Context, slot: &mut Option<Slot>) -> Result<bool, VideoError> {
+fn render_frame(
+    gl: &glow::Context,
+    slot: &mut Option<Slot>,
+    index: usize,
+    visible: bool,
+) -> Result<bool, VideoError> {
     let Some(slot) = slot.as_mut() else {
         return Ok(false);
     };
@@ -1687,17 +1982,25 @@ fn render_frame(gl: &glow::Context, slot: &mut Option<Slot>) -> Result<bool, Vid
         // A spurious wake. Leave it consumed; the next callback re-arms it.
         return Ok(false);
     }
-    if slot.video_width == 0 || slot.video_height == 0 {
-        // mpv has not reported the video size yet (the `dwidth`/`dheight`
-        // observations have not been delivered). Rendering now would size the
-        // FBO from the fallback, downscaling a larger video into it; the UI
-        // would then upscale the result back to the output, a visible softness.
-        // Wait for the observation, which wakes the worker, and retry.
+    // Size the FBO from mpv's own numbers: the display size once the video
+    // chain is configured, otherwise the coded size from `video-params`. A
+    // paused preload never configures the chain on the software rasteriser, so
+    // `dwidth`/`dheight` stay 0 for its whole preload; without the coded-size
+    // fallback its frame could never be rendered and the repeat would stall.
+    let (width, height) = if slot.video_width > 0 && slot.video_height > 0 {
+        (slot.video_width, slot.video_height)
+    } else {
+        (slot.param_width, slot.param_height)
+    };
+    if width == 0 || height == 0 {
+        // Neither size is known yet; wait for the observation, which wakes the
+        // worker, and retry. The frame flag is re-armed so this very frame is
+        // not lost.
         slot.frame_ready.store(true, Ordering::Release);
         return Ok(false);
     }
     let fbo_started = Instant::now();
-    ensure_fbo(gl, slot)?;
+    ensure_fbo(gl, slot, width, height, visible)?;
     let fbo_ms = fbo_started.elapsed().as_secs_f64() * 1000.0;
     let back = 1 - slot.front;
     if slot.fbos.get(back).is_some_and(|fbo| fbo.fence.is_some()) {
@@ -1743,6 +2046,7 @@ fn render_frame(gl: &glow::Context, slot: &mut Option<Slot>) -> Result<bool, Vid
         fbo_ms = format_args!("{fbo_ms:.2}"),
         fence_ms = format_args!("{fence_ms:.2}"),
         width,
+        slot = index,
         height,
         serial = slot.serial,
         pts_ms = slot.pts_ms.unwrap_or(-1),
@@ -1755,18 +2059,16 @@ fn render_frame(gl: &glow::Context, slot: &mut Option<Slot>) -> Result<bool, Vid
     Ok(true)
 }
 
-fn ensure_fbo(gl: &glow::Context, slot: &mut Slot) -> Result<(), VideoError> {
+fn ensure_fbo(
+    gl: &glow::Context,
+    slot: &mut Slot,
+    width: u32,
+    height: u32,
+    visible: bool,
+) -> Result<(), VideoError> {
     if !slot.dims_dirty {
         return Ok(());
     }
-    // Dimensions come from the `dwidth`/`dheight` observations, never a
-    // blocking `get_property` on this path (it stalled the worker ~200 ms
-    // while mpv reconfigured the video chain).
-    let (width, height) = if slot.video_width > 0 && slot.video_height > 0 {
-        (slot.video_width, slot.video_height)
-    } else {
-        (1280, 720)
-    };
     if slot
         .fbos
         .iter()
@@ -1775,9 +2077,12 @@ fn ensure_fbo(gl: &glow::Context, slot: &mut Slot) -> Result<(), VideoError> {
         slot.dims_dirty = false;
         return Ok(());
     }
-    // Never pull textures the UI may still sample. The slot is inactive or
-    // preloaded whenever this happens in normal playback.
-    if slot.has_frame {
+    // Never pull a texture the UI may still sample: a slot that is on screen
+    // (`visible`) and already has a frame keeps its FBO until it is replaced.
+    // A preloaded slot is not on screen, so it may be resized at any time; that
+    // is how a provisional coded-size FBO is corrected when the display size
+    // arrives.
+    if slot.has_frame && visible {
         return Ok(());
     }
     for fbo in &mut slot.fbos {
@@ -1857,7 +2162,6 @@ pub(super) fn spawn(
                 hwdec: "auto-safe".to_owned(),
                 last_published: None,
                 last_watchdog: Instant::now(),
-                last_pos_poll: Instant::now(),
                 last_audio_push: Instant::now(),
                 max_service_ms: 0.0,
                 slow_services: 0,
@@ -1886,7 +2190,9 @@ pub(super) fn spawn(
 
 #[cfg(test)]
 mod tests {
-    use super::{boundary_due, boundary_remaining, crossfade_gains, more_plays};
+    use super::{
+        boundary_due, boundary_remaining, crossfade_gains, more_plays, retired_serial_to_report,
+    };
 
     #[test]
     fn plays_remaining_matches_the_playback_setting() {
@@ -1938,5 +2244,23 @@ mod tests {
         assert!(boundary_due(0.0));
         // A late poll (position already past the end) must still hand over once.
         assert!(boundary_due(-0.1));
+    }
+
+    #[test]
+    fn a_retired_play_reports_its_end_only_when_nothing_continues_it() {
+        // The end-of-file event was swallowed while this thread rendered: the
+        // serial must be reported, or the greeter holds the last frame.
+        assert_eq!(retired_serial_to_report(1, false, false, Some(0)), Some(1));
+        // Nothing visible yet.
+        assert_eq!(retired_serial_to_report(1, false, false, None), Some(1));
+
+        // A repeat keeps the serial: the incoming already carries it.
+        assert_eq!(retired_serial_to_report(1, false, true, Some(1)), None);
+        // The end-of-file event already reported it.
+        assert_eq!(retired_serial_to_report(1, true, false, Some(0)), None);
+        // The never-adopted serial 0 is not the supervisor's to hear.
+        assert_eq!(retired_serial_to_report(0, false, false, Some(1)), None);
+        // A replacement already carries the same serial forward.
+        assert_eq!(retired_serial_to_report(2, false, false, Some(2)), None);
     }
 }
