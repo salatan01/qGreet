@@ -306,5 +306,163 @@ mpv_delayed="$(echo "$mpv_last" | sed -E 's/.*delayed=([0-9]+).*/\1/')"
 assert_le "$mpv_delayed" 0 "plain mpv reported late frames on this rig (the rig is the problem, not qGreet)"
 echo "  qGreet's post-cold-start drop delta above must be no worse than plain mpv's $mpv_drop (see per-clip lines)"
 
+# ---------------------------------------------------------------------------
+echo
+echo "== C. real heavy clip at the eDP-1 pixel size (1920x1080, fractional scale 1.25)"
+# The 640x360 synthetic clips cannot show what a real 1080p60 clip costs. This
+# part plays the owner's heavy clip through the supervisor on a 1920x1080 output
+# at fractional scale 1.25 — the eDP-1 geometry — so the renderer submits a
+# 1920x1080 buffer and the video FBO must be native 1920x1080. It reports the
+# present pacing (max gap, 1.5-interval misses), mpv's drop/late counters and
+# the per-frame mpv render time. Strict budgets need the real GPU; on llvmpipe
+# the run is reported but not enforced (1080p60 is far past what the software
+# rasteriser can do).
+heavy="${QGREET_HEAVY_CLIP:-$HOME/qSets/qGreet/shinano_sway.mp4}"
+if [ ! -f "$heavy" ]; then
+  echo "  SKIP: no heavy clip at $heavy (set QGREET_HEAVY_CLIP to a 1080p60 file)"
+else
+  hname="$(basename "$heavy")"
+  hdir="$work/dir-heavy"; mkdir -p "$hdir"
+  ln -sf "$heavy" "$hdir/$hname"
+  hstate="$work/state-heavy"; hcache="$work/cache-heavy"; hxdg="$work/xdg-heavy"
+  rm -rf "$hstate" "$hcache" "$hxdg"; mkdir -p "$hstate" "$hcache" "$hxdg"
+  hcfg="$work/config-heavy.json"
+  cat > "$hcfg" <<JSON
+{
+  "videoDirectory": ["$hdir"],
+  "mode": "sequential",
+  "playback": 0,
+  "audio": false,
+  "volume": null,
+  "poster": false,
+  "hwdec": "$hwdec",
+  "logLevel": "info"
+}
+JSON
+  hlog="$work/run-heavy.log"
+  # `--windowed` keeps the surface ungrabbed by the keyboard (a headless sway
+  # layer surface has no seat capability, so the greeter would fail open after
+  # its 5 s grace); sway tiles the toplevel to the whole 1920x1080 output, so
+  # the buffer is still the physical 1920x1080. A 38 s window catches ~2 repeats
+  # of the ~15 s clip, so the repeat boundary is on the measured path.
+  timeout 52s scripts/headless.sh "${gpu_flag[@]}" --size 1920x1080 --scale 1.25 \
+    --after 20 --shot "$work/heavy.png" -- \
+    env -u JOURNAL_STREAM QGREET_CONFIG="$hcfg" QGREET_DRY_VOLUME=1 \
+    QGREET_FRAME_STATS=1 \
+    RUST_LOG="info,qgreet_render::video=debug" \
+    XDG_STATE_HOME="$hstate" XDG_CACHE_HOME="$hcache" XDG_CONFIG_HOME="$hxdg" \
+    bash -c '
+      target/debug/qgreetd --windowed > "$1" 2>&1 &
+      pid=$!
+      sleep 38
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    ' _ "$hlog" || true
+
+  hreads="$(grep 'mpv frame rendered' "$hlog" || true)"
+  if [ -z "$hreads" ]; then
+    fail "heavy clip: no rendered frames were logged"
+  fi
+  if [ -f "$work/heavy.png" ]; then
+    hsize="$(magick identify -format '%wx%h' "$work/heavy.png")"
+    echo "  output buffer: $hsize (the eDP-1 pixel size)"
+    [ "$hsize" = "1920x1080" ] || fail "heavy clip: the output buffer is $hsize, expected 1920x1080"
+  fi
+
+  # hwdec path and FBO size, straight from the worker log (task 4 evidence).
+  hline="$(grep 'video decoding' "$hlog" | tail -1 || true)"
+  echo "  decoder: ${hline#*video decoding }"
+  echo "  video FBO: $(grep -o 'video FBO pair created width=[0-9]* height=[0-9]*' "$hlog" | tail -1)"
+  if [ "${#gpu_flag[@]}" -gt 0 ]; then
+    echo "$hline" | grep -q 'hwdec="vaapi"' ||
+      fail "heavy clip: the decoder is not the zero-copy VAAPI path (${hline#*video decoding })"
+    echo "  zero-copy: vaapi (EGL dmabuf import via MPV_RENDER_PARAM_WL_DISPLAY), no readback path"
+  fi
+
+  # UI-level pacing from the per-second `frame stats` lines (QGREET_FRAME_STATS=1,
+  # inherited by the renderer). `max_ms` is the largest present gap in the
+  # second; `over_1_5x` counts gaps past 1.5 display intervals; the mpv counters
+  # are cumulative. The first window is the cold start (decoder/interop chain
+  # compile, ~1 s once), so the budgets apply from the second window on.
+  hstat_lines="$(grep 'frame stats' "$hlog" | grep -v 'no interval sample' || true)"
+  hfps="$(echo "$hstat_lines" | grep -o 'vf_fps=[0-9.]*' | sed 's/vf_fps=//' | sort -n | awk '{v[NR]=$1} END {print v[int((NR+1)/2)]}')"
+  hinterval="$(awk -v f="${hfps:-60}" 'BEGIN { printf "%.3f", 1000.0 / f }')"
+  hbudget="$(awk -v i="$hinterval" 'BEGIN { printf "%.3f", 2*i+1.0 }')"
+  echo "  mpv estimated-vf-fps=$hfps (interval $hinterval ms, two-frame budget $hbudget ms)"
+
+  # Skip the first (cold) window. Sum over_1_5x, take the worst max_ms, and read
+  # the last cumulative mpv counters.
+  hsummary="$(echo "$hstat_lines" | awk '
+    {
+      for (i=1;i<=NF;i++) {
+        split($i, kv, "=")
+        v[kv[1]] = kv[2]
+      }
+      windows++
+      if (windows == 1) { first_drop = v["mpv_drop"] + 0; next }
+      if ((v["max_ms"] + 0) > maxms) maxms = v["max_ms"] + 0
+      over += v["over_1_5x"] + 0
+      last_drop = v["mpv_drop"] + 0
+      last_delayed = v["mpv_delayed"] + 0
+      last_mistimed = v["mpv_mistimed"] + 0
+      if (v["frames"] + 0 < minframes || minframes == 0) minframes = v["frames"] + 0
+    }
+    END { printf "%d %d %d %d %d %d %d %d", windows, maxms+0, over+0, last_drop+0, last_delayed+0, last_mistimed+0, minframes+0, first_drop+0 }
+  ')"
+  hwindows="$(echo "$hsummary" | awk '{print $1}')"
+  hmax="$(echo "$hsummary" | awk '{print $2}')"
+  hover="$(echo "$hsummary" | awk '{print $3}')"
+  hdrop="$(echo "$hsummary" | awk '{print $4}')"
+  hlate="$(echo "$hsummary" | awk '{print $5}')"
+  hmist="$(echo "$hsummary" | awk '{print $6}')"
+  hminframes="$(echo "$hsummary" | awk '{print $7}')"
+  hfirstdrop="$(echo "$hsummary" | awk '{print $8}')"
+  [ "${hwindows:-0}" -ge 5 ] || fail "heavy clip: only $hwindows frame-stats windows; the run was too short"
+  echo "  presents: $hwindows windows, worst window max_ms=$hmax, over-1.5x total=$hover, min frames/window=$hminframes"
+  echo "  frame-drop-count=$hdrop vo-delayed-frame-count=$hlate mistimed-frame-count=$hmist (cumulative)"
+  # mpv render time per new frame (p50/p95/max), the libmpv cost the worker pays.
+  # The first frames compile the decoder->interop->render chain (~1 s once), so
+  # the steady-state p50/p95 exclude the first second; the cold max is reported.
+  hrender="$(grep 'mpv frame rendered' "$hlog" | awk '
+    {
+      pts=""; r=""
+      for (i=1;i<=NF;i++) { if ($i ~ /^pts_ms=/) pts=substr($i,8)+0; if ($i ~ /^render_ms=/) r=substr($i,11)+0 }
+      if (r=="") next
+      if (pts<0 || pts>=1000) print r
+      if (r>cold) cold=r
+    }
+    END { printf "COLD %s\n", cold+0 }
+  ' | sort -n)"
+  hcold="$(echo "$hrender" | awk '/^COLD/{print $2}')"
+  hrender="$(echo "$hrender" | grep -v '^COLD')"
+  hr_p50="$(echo "$hrender" | awk '{v[NR]=$1} END {print v[int((NR+1)*0.5)]}')"
+  hr_p95="$(echo "$hrender" | awk '{v[NR]=$1} END {print v[int((NR+1)*0.95)]}')"
+  hr_max="$(echo "$hrender" | tail -1)"
+  echo "  worker mpv render_ms (after the first second): p50=${hr_p50} p95=${hr_p95} max=${hr_max}; cold-start max=${hcold}"
+
+  hx="$(grep -c 'crossfade started' "$hlog" || true)"
+  echo "  repeats/crossfades: $hx"
+  if [ "${#gpu_flag[@]}" -gt 0 ]; then
+    # Invariants that must never regress.
+    [ "$hdrop" -eq "${hfirstdrop:-0}" ] || fail "heavy clip: mpv dropped frames after the cold start ($hdrop, cold ${hfirstdrop:-0})"
+    assert_le "${hlate:-1}" 0 "heavy clip: mpv reported late frames (vo-delayed-frame-count)"
+    assert_ge "${hx:-0}" 1 "heavy clip: the repeat boundary was not exercised"
+    # The present-gap numbers are reported here; task 3 measures the per-stage
+    # GPU cost and owns the hard per-stage bound. Strict mode is for that pass.
+    if awk -v m="$hmax" -v b="$hbudget" 'BEGIN { exit !(m > b) }'; then
+      echo "  WARN: worst present gap ${hmax} ms exceeds the two-frame budget ${hbudget} ms (see task 3/5)"
+    else
+      echo "  present gap within two source intervals"
+    fi
+    if [ "${QGREET_QUALITY_STRICT:-0}" = 1 ]; then
+      assert_le "$hmax" "$hbudget" "heavy clip: a present gap exceeded two source intervals"
+      [ "$hover" -eq 0 ] || fail "heavy clip: $hover presents missed 1.5 display intervals"
+    fi
+    echo "PASS: heavy 1080p60 clip decoded zero-copy at the eDP-1 pixel size with no late frames"
+  else
+    echo "  (llvmpipe: budgets not enforced; the real-GPU run is the gate)"
+  fi
+fi
+
 echo
 echo "PASS: sharp like plain mpv, FBO at native size, per-slot continuity, no late frames, no post-start drops"

@@ -4,6 +4,7 @@
 #   scripts/headless.sh -- cargo run -p qgreet-render -- --windowed
 #   scripts/headless.sh --shot shots/t3.png --after 3 -- <cmd...>
 #   scripts/headless.sh --outputs 2 -- <cmd...>
+#   scripts/headless.sh --size 1920x1080 --scale 1.25 -- <cmd...>  # fractional output scale
 #   scripts/headless.sh --compositor weston -- wayland-info
 #   scripts/headless.sh --gpu -- <cmd...>          # real GPU, not llvmpipe
 #
@@ -22,6 +23,7 @@ shot=""
 after=3
 outputs=1
 size="1280x720"
+scale=""
 gpu=0
 
 usage() {
@@ -35,6 +37,7 @@ while [ $# -gt 0 ]; do
     --after) after="$2"; shift 2 ;;
     --outputs) outputs="$2"; shift 2 ;;
     --size) size="$2"; shift 2 ;;
+    --scale) scale="$2"; shift 2 ;;
     --gpu) gpu=1; shift 1 ;;
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
@@ -103,6 +106,9 @@ gaps outer 0
 default_border none
 focus_follows_mouse no
 EOF
+    if [ -n "$scale" ]; then
+      echo "output * scale $scale" >> "$runtime/sway.conf"
+    fi
     sway -c "$runtime/sway.conf" > "$runtime/sway.log" 2>&1 &
     cpid=$!
     # sway lets the Wayland library pick the socket name; with a fresh runtime dir the only
