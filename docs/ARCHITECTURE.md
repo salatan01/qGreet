@@ -218,11 +218,14 @@ the supervisor's `play` differs, it replaces the primed file.
 
 **Changes.** `play` carries the file after the requested one (`next`) and the play count
 (`loops`). The worker preloads the *next thing it will need* paused in the idle slot — the
-same file again while plays remain, otherwise `next` — steps one frame, and waits for it to
-be fenced. When the supervisor asks for that file, the worker adopts the preloaded slot (no
-reload). If the old video is still visible, the UI fades the new frame over the old one for
-200 ms (`video::worker::CROSSFADE`), driven by the frame-callback clock; the old slot is
-retired after the fade and the following item is preloaded in its place. End-of-file hands
+same file again while plays remain, otherwise `next` — and primes it with an async
+`seek 0.001 exact` until its first frame is fenced. A paused player does not reliably
+configure its video chain on its own, so without the prime it can reach the hand-over with
+no frame to blend. When the supervisor asks for that file, the worker adopts the preloaded
+slot (no reload). If the old video is still visible, the UI fades the new frame over the
+old one for 200 ms (`video::worker::CROSSFADE`), driven by the frame-callback clock; the old
+slot is retired after the fade and the following item is preloaded in its place. End-of-file
+hands
 over to the preloaded slot immediately and the following `play` adopts it (serial 0 -> serial
 N) without restarting the file. There is never a visible gradient frame between videos: the
 old frame stays until the new frame is fenced. The first video still uses the entrance dip.
@@ -230,9 +233,10 @@ old frame stays until the new frame is fenced. The first video still uses the en
 **Repeats.** A repeat is the same kind of switch, never an mpv loop: `loop-file` is left at
 its default so the worker controls the boundary. Each fast player is not asked to seek; when
 a play nears its end the worker starts the preloaded replay at `duration - CROSSFADE` while
-the current play is still moving, so the blend never lands on a stopped frame. `duration` is
-read once and the position comes from the worker's own start clock (a paused preload must not
-be polled). Both players' audio gains follow an equal-power curve across the blend
+the current play is still moving, so the blend never lands on a stopped frame. `duration` and
+the position arrive as mpv observations (`duration`, `time-pos`); nothing is read
+synchronously on the worker loop, and a paused preload is never polled. Both players' audio
+gains follow an equal-power curve across the blend
 (`out^2 + in^2 == 1`), and the audio gate is applied once, never per repeat. `ended` is
 withheld until the *last* play of the serial so the supervisor advances exactly once; the
 loop count, `next` and serial are carried into each replay slot. If `duration` is still
@@ -244,6 +248,15 @@ playing an `END_FILE` error reports `failed` for that serial; a failed preload i
 when its `play` adopts it (serial 0 never looks like the current video failed). A 4 s
 watchdog on the playing slot does the same. `Play` failures keep the last published frame;
 the supervisor advances as usual.
+
+**Worker hygiene.** Every mpv value the loop needs arrives as an observation; the only
+synchronous calls left are the commands themselves. A pass drains at most 64 mpv events per
+slot, so a burst of decoder logs cannot stall the picture, and mpv's log level is gated by
+`QGREET_MPV_LOG` (default `warn`). The video FBO is sized from `dwidth`/`dheight`, falling
+back to the observed coded `video-params` size while a paused player has no configured
+chain; a provisional FBO is corrected only while its slot is off screen. If a slot retired
+during a long render loses mpv's `EndFile` to the replacing `loadfile`, the worker reports
+that serial once so the supervisor never hangs.
 
 ## 6. Supervisor design
 

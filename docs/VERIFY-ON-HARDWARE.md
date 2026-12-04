@@ -517,3 +517,67 @@ pre-picked `pending` video is primed with `--first-video` before the supervisor'
    and can starve the renderer until the heartbeat watchdog fires (the same crash-loop
    happens on the unmodified tree); the script retries an unhealthy run, so a green gate
    here still needs the owner's eye on the real seam.
+
+## Playback quality pass (pre-M6)
+
+The owner reported that qGreet looked softer and stuttered where plain `mpv` did not. This
+pass removed the soft quality profile, stopped the worker blocking on mpv calls, and made a
+paused preload reliably deliver its first frame (`docs/DECISIONS.md` 2026-12-04). The
+deterministic gates are green; these are the owner's real-hardware confirmations.
+
+1. **Deterministic gates** (`[S]`, already run by the agent).
+
+   ```
+   just playback-quality 2>&1 | tee /tmp/qgreet-quality.log
+   just playback-check   2>&1 | tee /tmp/qgreet-playback.log
+   ```
+
+   Expected:
+
+   ```
+   PASS: qGreet renders the native-size frame as sharply as plain mpv (RMSE 0.0087 <= 0.012)
+   PASS: sharp like plain mpv, FBO at native size, per-slot continuity, no late frames, no post-start drops
+   ...
+   boundaries=N bad_incoming=0 bad_outgoing=0
+   OK: repeats are seamless switches (no poster, no frozen repeat, first-frame replay, no audio re-gate)
+   ```
+
+2. **Real-GPU sharpness and pacing** (`[U]`; headless, safe). On the owner's machine the same
+   gate uses the real render node (`/dev/dri/renderD128`) and VAAPI, so it measures the
+   production path without touching the running session:
+
+   ```
+   just playback-quality 2>&1 | tee /tmp/qgreet-quality-gpu.log
+   ```
+
+   Expect `renderer: GPU (/dev/dri/renderD128), hwdec=vaapi`, then per clip `24/30/60 fps:
+   vo-delayed-frame-count=0`, `after-start delta=0`, `max content gap ... <= ... budget`,
+   `repeats >= 3`, and the final `PASS`. Report the RMSE and each clip's max gap versus its
+   budget. A failure means the real driver behaves differently from the headless GPU: keep
+   the log directory the script prints (`/tmp/qgreet-quality-*`) and the `mpv frame rendered`
+   lines around the failure.
+
+3. **Real session, 60 s clip and three repeats** (`[U]`; windowed, safe). Use one long clip
+   (the owner's library) with `playback: 2` so it repeats, and watch three seams:
+
+   ```
+   mkdir -p .dev
+   jq '. + {videoDirectory: ["'"$HOME"'/qSets/qGreet"], mode: "sequential", playback: 2}' \
+     dev/config.real.json > .dev/config.quality.json
+   QGREET_CONFIG="$PWD/.dev/config.quality.json" QGREET_FRAME_STATS=1 QGREET_FRAME_TRACE=1 \
+     QGREET_DRY_VOLUME=1 XDG_STATE_HOME="$PWD/.dev/state" XDG_CACHE_HOME="$PWD/.dev/cache" \
+     cargo run -q -p qgreetd -- --windowed 2>&1 | tee /tmp/qgreet-quality-real.log
+   ```
+
+   Expect, per repeat, `video boundary: ... remaining_ms~200 ... repeat=true incoming_ms=0`
+   then `crossfade started (200 ms ...) ... incoming_ms=0`, with no frame carrying
+   `poster=true`/`video=false` after the first frame and no pause at the seam. Compare the
+   picture next to a native toolkit app: it must be as sharp, not softened. Report the log
+   block and a few `frame trace` lines across one seam.
+
+   A plain `--windowed` run on the real session is throttled by niri (an unfocused window
+   gets ~5 fps), so frame *pacing* is measured in step 2, not here; this step is the eye and
+   the seam log.
+
+4. **M6 stays closed.** The 60-minute soak and the perf numbers remain M6 work; do not start
+   them from this pass.

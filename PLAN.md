@@ -202,6 +202,13 @@ Acceptance:
       the fallback used
 - [ ] [U] a repeat (`playback: 2`) is a seamless crossfade: no frozen last frame or poster
       flash at the seam and no audio click/restart (steps in `docs/VERIFY-ON-HARDWARE.md`)
+- [x] [S] playback matches plain `mpv` on the same rig: the video FBO is the native size
+      (1920x1080 for a 1080p clip, never the 720p fallback), qGreet's rendered frame differs
+      from plain `mpv` by RMSE 0.0087 (threshold 0.012), and 24/30/60 fps clips (rate read
+      from mpv) show no content gap over two source intervals after the cold start, no
+      `vo-delayed-frame-count` and no post-start frame drop; no non-GL worker stage overruns
+      the two-interval budget (evidence: `just playback-quality` PASS and `just playback-check`
+      `bad_incoming=0 bad_outgoing=0`; owner's real-GPU run in `docs/VERIFY-ON-HARDWARE.md`)
 
 ## M5 - Frosted-glass UI
 
