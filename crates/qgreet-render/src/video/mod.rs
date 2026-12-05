@@ -361,9 +361,10 @@ impl Video {
     }
 
     /// Create and warm the idle second player, deferred until the first live
-    /// frame has held for `WARM_SLOT1_DELAY` (see `wl::State::tick`). Slot 1 is
-    /// only needed to preload the *next* video, which is never urgent at
-    /// startup, so its mpv init must not compete with slot 0's first frame.
+    /// frame has held for `WARM_SLOT1_FLOOR` and the worker reports the second
+    /// player is actually needed (see `wl::State::tick`). Slot 1 is only needed
+    /// to preload the *next* video, which is never urgent at startup, so its mpv
+    /// init must not compete with slot 0's first frame.
     pub(crate) fn warm_slot1(&self) {
         send(&self.commands, Command::WarmSlot1);
     }

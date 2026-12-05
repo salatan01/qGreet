@@ -79,12 +79,14 @@ const TICK: Duration = Duration::from_millis(16);
 /// the card must not freeze when it becomes visible again.
 const CALLBACK_STALL: Duration = Duration::from_millis(200);
 /// How long the first live video must hold before a lazy slot-1 warm-up is even
-/// considered. This is a safety floor for a very short clip, not the trigger:
-/// the worker decides when the second player is *needed* (within
-/// `SLOT1_PRELOAD_LEAD_MS` of the clip's end). Creating it only then keeps a
-/// second mpv init and render-context creation out of slot 0's first decode and
-/// out of the whole first seconds of playback.
-const WARM_SLOT1_FLOOR: Duration = Duration::from_millis(400);
+/// considered (the design's 0.5 s lower bound; see
+/// `docs/superpowers/specs/2026-12-05-startup-critical-path-design.md`). This is
+/// a safety floor for a very short clip, not the trigger: the worker decides
+/// when the second player is *needed* (within `SLOT1_PRELOAD_LEAD_MS` of the
+/// clip's end). Creating it only then keeps a second mpv init and render-context
+/// creation out of slot 0's first decode and out of the first seconds of
+/// playback.
+const WARM_SLOT1_FLOOR: Duration = Duration::from_millis(500);
 /// When to start the off-thread card-text prewarm at the latest. The prewarm
 /// waits for the first live video frame so its CPU burst cannot compete with
 /// mpv's startup (measured to push a startup frame past the two-interval
@@ -388,7 +390,7 @@ pub(crate) struct State {
     first_frame_sent: bool,
     first_video_frame_sent: bool,
     /// When the first live video frame was presented; the deferred slot-1
-    /// warm-up starts `WARM_SLOT1_DELAY` after this.
+    /// warm-up cannot start before `WARM_SLOT1_FLOOR` after this.
     first_video_at: Option<Instant>,
     /// The deferred slot-1 warm-up request has been sent to the worker.
     warm_slot1_sent: bool,

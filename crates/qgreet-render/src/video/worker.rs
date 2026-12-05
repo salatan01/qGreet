@@ -93,9 +93,10 @@ pub(super) enum Command {
     AudioAllowed(bool),
     AudioEnabledAt(bool, Instant),
     DitherOff,
-    /// Create and warm the idle second player. Sent by the UI only after the
-    /// first live frame has held for `WARM_SLOT1_DELAY`; until then slot 1 does
-    /// not exist and a preload request is queued.
+    /// Create and warm the idle second player. Sent by the UI once the worker
+    /// reports the second player is needed and the first live frame has held for
+    /// `WARM_SLOT1_FLOOR`; until then slot 1 does not exist and a preload request
+    /// is queued.
     WarmSlot1,
     Quit,
 }
@@ -391,6 +392,7 @@ impl Worker {
             self.service_slots();
             self.phase("service_slots", stage);
             self.poll_slot1();
+            self.drain_queued_preload();
             let stage = Instant::now();
             self.prime_preloads(Instant::now());
             self.poll_publishes();
@@ -466,9 +468,21 @@ impl Worker {
             }
         }
         self.poll_slot1();
+        self.drain_queued_preload();
+    }
+
+    /// Start the preload that was queued while both slots were busy, once a slot
+    /// is free. A lazy slot 1 is created asynchronously, so the first request
+    /// (`warm_slot1`) can arrive before the slot exists; without this the queue
+    /// would never drain and a repeat would have no incoming slot to hand over
+    /// to. `preload` re-queues when no slot is free, so this is idempotent and
+    /// safe to call every pass.
+    fn drain_queued_preload(&mut self) {
         if self.incoming.is_none()
+            && self.free_slot().is_some()
             && let Some(next) = self.queued_next.clone()
         {
+            self.queued_next = None;
             self.preload(&next);
         }
     }
@@ -2320,6 +2334,35 @@ impl MpvPrewarm {
     }
 }
 
+impl Drop for MpvPrewarm {
+    /// A detached helper thread must never outlive the renderer. On an early
+    /// setup failure (no Wayland display, no layer-shell, ...) `connect` drops
+    /// the prewarm before the worker can take the handle; without this `Drop`
+    /// the thread would still be inside libmpv while the process exits, and
+    /// libmpv would free process-global state from under it — observed as
+    /// `double free or corruption` and SIGABRT instead of exit code 10.
+    ///
+    /// Wait (bounded, like `take`) for the handle to arrive or the thread to
+    /// stop, drop the handle here, then join. A stuck libmpv is abandoned
+    /// rather than allowed to hang the exit.
+    fn drop(&mut self) {
+        let Some(join) = self.join.take() else {
+            return;
+        };
+        match self.rx.recv_timeout(PREWARM_TIMEOUT) {
+            Ok(handle) => {
+                drop(handle);
+                ignore_result(join.join());
+            }
+            Err(RecvTimeoutError::Disconnected) => ignore_result(join.join()),
+            Err(RecvTimeoutError::Timeout) => {
+                tracing::warn!("mpv prewarm did not stop in time; detaching at exit");
+                drop(join);
+            }
+        }
+    }
+}
+
 /// Spawn the worker. Returns its command channel and the thread handle.
 /// The worker's mpv inputs: the shader-cache directory and an optional
 /// pre-created first handle. Bundled so `spawn` keeps a readable parameter list.
@@ -2420,8 +2463,8 @@ pub(super) fn spawn(
 #[cfg(test)]
 mod tests {
     use super::{
-        boundary_due, boundary_remaining, crossfade_gains, more_plays, retired_serial_to_report,
-        second_player_due,
+        MpvPrewarm, boundary_due, boundary_remaining, crossfade_gains, more_plays,
+        retired_serial_to_report, second_player_due,
     };
 
     #[test]
@@ -2443,6 +2486,38 @@ mod tests {
         assert!(!second_player_due(Some(3000), 2900, true, true));
         // A named next file still waits for the lead, not the whole clip.
         assert!(!second_player_due(Some(3000), 0, true, false));
+    }
+
+    #[test]
+    fn dropping_a_prewarm_waits_for_its_helper_thread() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<super::Mpv, String>>();
+        let finished = Arc::new(AtomicUsize::new(0));
+        let flag = Arc::clone(&finished);
+        let join = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            super::ignore_result(tx.send(Err("test".to_owned())));
+            flag.store(1, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        // Dropping without taking must join the helper: a detached thread would
+        // still be inside libmpv while the process exits.
+        drop(MpvPrewarm {
+            rx,
+            join: Some(join),
+        });
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            1,
+            "drop left the prewarm helper running"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(20),
+            "drop must wait for the helper to finish"
+        );
     }
 
     #[test]

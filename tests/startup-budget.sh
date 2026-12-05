@@ -18,7 +18,8 @@
 # renderer writes the first committed frame as an RGBA PAM
 # (`QGREET_CAPTURE_FIRST_FRAME`), and this script reads its pixels back. The first
 # `frame trace` line is also checked for forbidden poster/video flags, and `slot 1`
-# must not appear until the first live frame has held ~750 ms.
+# must not appear until the first live frame has held at least the warm-up floor
+# (`WARM_SLOT1_FLOOR`, 500 ms in `qgreet-render`).
 #
 # Timing is enforced on the BEST of N runs (default 5): the headless compositor's
 # configure round-trip alone swings by hundreds of milliseconds with machine load
@@ -139,8 +140,10 @@ spawn_latency() { # log
   return 0
 }
 
-# Print complaints about the deferred slot 1 (design: created only after the
-# first live frame has held ~750 ms); non-zero if any.
+# Print complaints about the deferred slot 1 (design: created only once the
+# worker reports the second player is needed and the first live frame has held at
+# least `WARM_SLOT1_FLOOR`); non-zero if any. The floor is 500 ms in the
+# renderer; 400 ms is the enforced lower bound with clock-rounding tolerance.
 slot1_deferral() { # log
   local log=$1 live slot
   live="$(grep -m1 'first live video presented' "$log" | grep -oE 't_ms=[0-9]+' | cut -d= -f2)"
@@ -149,8 +152,8 @@ slot1_deferral() { # log
     echo "slot 1 was never created after the first live frame"
     return 1
   fi
-  if [ -n "$live" ] && [ "$slot" -lt $((live + 700)) ]; then
-    echo "slot 1 ready (t_ms=$slot) was not deferred past the first live frame (t_ms=$live) + 700 ms"
+  if [ -n "$live" ] && [ "$slot" -lt $((live + 400)) ]; then
+    echo "slot 1 ready (t_ms=$slot) was not deferred past the first live frame (t_ms=$live) + 400 ms"
     return 1
   fi
   return 0
