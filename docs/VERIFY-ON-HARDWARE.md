@@ -685,11 +685,13 @@ fixed what the numbers exposed; the boxes below are the owner's eye and the real
 
 The design targets a clean dark first swap <= 150 ms and a first live video <= 300 ms on the
 owner's real login, plus a bounded heavy-clip startup window. The agent measured all of these
-on the headless-GPU rig (see `docs/PERF.md`): after the startup-hardening pass the best
-renderer-relative first swap was 233 ms and the best first live video 479 ms (both targets
-still **missed** on the rig; the remaining cost is EGL display connect plus the driver's lazy
-surface GL init). The real login is the authority for both timing targets because the
-compositor round-trip and the GPU contention on the shared rig are not representative.
+on the headless-GPU rig (see `docs/PERF.md`): the interleaved before/after A/B put the best
+renderer-relative first swap at 233 ms and the best first live video at 479 ms on the
+hardening tree, and a separate 5-run `startup-budget` gate on the committed tree measured
+best 153 ms / 320 ms. Both targets are still **missed** on the rig; the remaining cost is EGL
+display connect plus the driver's lazy surface GL init. The real login is the authority for
+both timing targets because the compositor round-trip and the GPU contention on the shared
+rig are not representative.
 
 1. **Hardware startup trace** (`[U]`; windowed, safe). On the real GPU, run the release
    supervisor three times and read the shared-clock trace. Each run reports

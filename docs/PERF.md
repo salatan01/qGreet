@@ -311,15 +311,20 @@ What changed, and where the remaining milliseconds go:
 
 ### Gates (`just startup-budget`, 5 release supervised runs, headless real-GPU rig)
 
-| metric | values | best | cap |
-|---|---|---|---|
-| `first_frame_ms` | 480 200 167 153 310 | 153 | 150 (MISS) |
-| `first_video_ms` | 954 476 397 416 538 | 397 | 400 (met) |
+Two 5-run sets: the first before the prewarm-join fix, the second on the committed hardening
+tree. Both are shown so the run-to-run spread is visible.
 
-All five runs passed the clean-dark-first-frame pixel check, the spawn-latency check
-(3-4 ms), and the deferred-slot-1 check (`slot 1 ready` after `first live + 400 ms`). The
-first-swap best is 3 ms over the 150 ms cap on this shared rig; the owning stage is the EGL
-display connect plus the surface GL program build (above), not the renderer's own work.
+| metric | set 1 | set 2 (committed tree) | best | cap |
+|---|---|---|---|---|
+| `first_frame_ms` | 480 200 167 153 310 | 359 155 243 269 157 | 153 | 150 (MISS) |
+| `first_video_ms` | 954 476 397 416 538 | 730 369 467 527 320 | 320 | 400 (met) |
+
+All ten runs passed the clean-dark-first-frame pixel check, the spawn-latency check
+(1-4 ms), and the deferred-slot-1 check (`slot 1 ready` after `first live + 400 ms`). The
+first-swap best is 3-5 ms over the 150 ms cap on this shared rig; the owning stage is the EGL
+display connect plus the surface GL program build (above), not the renderer's own work. The
+second set's first-live best (320 ms) is still over the 300 ms target but under the 400 ms
+regression cap.
 
 ### Heavy-clip initial window after the lazy slot (`tests/playback-quality.sh` part C)
 
