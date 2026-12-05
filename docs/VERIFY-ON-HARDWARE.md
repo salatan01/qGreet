@@ -685,31 +685,41 @@ fixed what the numbers exposed; the boxes below are the owner's eye and the real
 
 The design targets a clean dark first swap <= 150 ms and a first live video <= 300 ms on the
 owner's real login, plus a bounded heavy-clip startup window. The agent measured all of these
-on the headless-GPU rig (see `docs/PERF.md`): first swap best 163-164 ms (target **missed**),
-first live video best 278 ms / reliable best-of-20 344 ms (target not reliably demonstrated).
-The real login is the authority for both timing targets because the compositor round-trip on
-the headless rig is not representative.
+on the headless-GPU rig (see `docs/PERF.md`): after the startup-hardening pass the best
+renderer-relative first swap was 233 ms and the best first live video 479 ms (both targets
+still **missed** on the rig; the remaining cost is EGL display connect plus the driver's lazy
+surface GL init). The real login is the authority for both timing targets because the
+compositor round-trip and the GPU contention on the shared rig are not representative.
 
 1. **Hardware startup trace** (`[U]`; windowed, safe). On the real GPU, run the release
-   supervisor against the real library and read the shared-clock trace:
+   supervisor three times and read the shared-clock trace. Each run reports
+   `first_frame_ms` (renderer-relative, target <= 150) and `first_video_ms` (renderer-relative,
+   target <= 300) plus the shared `t_ms` of every stage:
 
    ```
    just build
-   QGREET_FRAME_TRACE=1 QGREET_DRY_VOLUME=1 \
-     XDG_STATE_HOME="$PWD/.dev/state" XDG_CACHE_HOME="$PWD/.dev/cache" \
-     QGREET_CONFIG="$PWD/dev/config.real.json" \
-     RUST_LOG="info,qgreet_render=debug" \
-     ./target/release/qgreetd --windowed 2>&1 | tee /tmp/qgreet-m6-startup.log
-   grep -E 'startup stage=|first frame presented|first live video presented|slot 1 (ready|warm)' \
-     /tmp/qgreet-m6-startup.log
+   for i in 1 2 3; do
+     QGREET_FRAME_TRACE=1 QGREET_DRY_VOLUME=1 \
+       XDG_STATE_HOME="$PWD/.dev/state" XDG_CACHE_HOME="$PWD/.dev/cache" \
+       QGREET_CONFIG="$PWD/dev/config.real.json" \
+       RUST_LOG="info,qgreet_render=debug" \
+       timeout --signal=TERM --kill-after=2 8 ./target/release/qgreetd --windowed \
+       2>&1 | tee "/tmp/qgreet-m6-startup-$i.log"
+     grep -aE 'startup stage=|first frame presented|first live video presented|slot 1 (ready|warm)' \
+       "/tmp/qgreet-m6-startup-$i.log"
+   done
    ```
 
-   Report `first_frame_ms` (target <= 150) and `first_video_ms` (target <= 300), the shared
-   `t_ms` of each stage, and that `slot 1 ready` is at least 700 ms after
-   `first live video presented`. The first committed frame must be one solid dark frame only:
-   the first `frame trace` line must carry `hidden=true poster=false video=false`. Run it a
-   few times: the headless agent saw a 100+ ms swing run to run. Repeat against the installed
-   unit and paste both:
+   Report, for each of the three runs, `first_frame_ms` and `first_video_ms` (the
+   renderer-relative section 7 basis) **and** the shared `t_ms` of each, plus the per-stage
+   `t_ms` chain (`renderer entry` / `egl ready` / `slot 0 ready` / `first roundtrip` /
+   `surface programs` / `first compositor swap` / `first live video`). The shared clock
+   originates in `qgreetd`, so `t_ms("renderer entry")` includes the supervisor's
+   exec/loader/link cost before the renderer's `main`; the renderer-relative numbers exclude
+   it. The first committed frame must be one solid dark frame only: the first `frame trace`
+   line must carry `hidden=true poster=false video=false`. `slot 1 ready` must be after
+   `first live video presented` (the warm-up is now lazy, not a fixed 750 ms). Repeat against
+   the installed unit and paste both:
 
    ```
    systemctl --user restart qgreet
@@ -732,11 +742,17 @@ the headless rig is not representative.
    between them, paste the surrounding `frame trace` lines so the agent can attribute it.
 
 3. **Heavy-clip startup window** (`[U]`; headless, safe). `just playback-quality` part C plays
-   the real 1080p60 clip at the eDP-1 geometry and prints the first-live + 1 s window. Paste
-   the `== C` block, including the `first-live + 1 s window: ... renderer-owed max ... ms,
-   raw present gap max ... ms` line. The agent's bound is the renderer-owed share <= two
-   source intervals (measured 17 ms vs the 33.333 ms budget on the reference GPU); the raw
-   gap may exceed it because the headless compositor skips vblanks.
+   the real 1080p60 clip at the eDP-1 geometry and prints the renderer-owed present gap over
+   the first-live + 10 s window **and** around the lazy slot-1 creation. Paste the `== C`
+   block, including both `renderer-owed max ... ms, raw present gap max ... ms` lines. The
+   agent's bound is the renderer-owed share <= two source intervals; the raw gap may exceed it
+   because the headless compositor skips vblanks. A shared-GPU contention spike can put one
+   run over the bound (observed once: 88 ms, with a 276 ms worker first render and 12 dropped
+   frames vs 4-11 ms uncontended); part C retries the heavy window once and gates the better
+   result, printing both. If the retry also exceeds the bound, paste both blocks so the agent
+   can separate a renderer stall from host contention. The agent's measurement on the
+   reference GPU is in `docs/PERF.md`; the real panel is the authority for whether the owner
+   sees a hitch.
 
 4. **Real audio at the configured volume** (`[U]`; the real qgreet unit). The installed config
    sets `"audio": true` and `"volume": 20`, so the greeter must bring the default sink to
@@ -787,9 +803,10 @@ the headless rig is not representative.
 Everything the agent cannot run on the dev box, cross-referenced to its section above. Work
 top to bottom; each section has the exact copy-pasteable commands.
 
-- [ ] M6 §1 **Hardware startup trace** — `first_frame_ms` (target <= 150), `first_video_ms`
-      (target <= 300), the shared `t_ms`, the clean first frame, and `slot 1 ready` >= 700 ms
-      after `first live video presented`.
+- [ ] M6 §1 **Hardware startup trace** — three runs, each reporting `first_frame_ms`
+      (target <= 150) and `first_video_ms` (target <= 300) with the shared `t_ms` of every
+      stage, the per-stage `t_ms` chain, the clean first frame, and `slot 1 ready` after
+      `first live video presented`.
 - [ ] M6 §2 **Startup text-upload hitch** — `card text prewarmed (off-thread)` after the first
       live frame, no render-thread text raster.
 - [ ] M6 §3 **Heavy-clip startup window** — paste the `== C` block (renderer-owed <= two source
