@@ -29,6 +29,12 @@ use crate::startup;
 
 /// Crossfade between two videos (`docs/ARCHITECTURE.md` 5c).
 pub(super) const CROSSFADE: Duration = Duration::from_millis(200);
+/// The hwdec the worker starts with, before the supervisor's `Ui` arrives.
+pub(super) const DEFAULT_HWDEC: &str = "auto-safe";
+/// Start the idle second player when the active clip has this much left, so its
+/// handle and render context are ready before the hand-over but do not cost
+/// startup time or a mid-playback stall.
+pub(super) const SLOT1_PRELOAD_LEAD_MS: i64 = 2500;
 /// The worker wakes at least this often: a slow mpv call only delays the next
 /// video frame, never a UI present.
 const IDLE_WAIT: Duration = Duration::from_millis(2);
@@ -118,6 +124,13 @@ pub(super) struct Published {
     /// Playback positions for `a` and `b` in milliseconds (debug trace).
     pub time_ms: Option<i64>,
     pub next_time_ms: Option<i64>,
+    /// Decoded duration of the active clip in milliseconds, once mpv reports it.
+    pub duration_ms: Option<i64>,
+    /// The active clip is close enough to its end (or has a known next file)
+    /// that the idle second player is needed. The UI debounces this into one
+    /// `WarmSlot1`; the worker never creates the second player for a clip that
+    /// ends without another play.
+    pub needs_second: bool,
     /// mpv's counters for the frame on screen (see `VideoCounters`).
     pub drop_count: i64,
     pub delayed_count: i64,
@@ -305,6 +318,13 @@ struct Worker {
     max_service_ms: f64,
     slow_services: u64,
     first_video_published: bool,
+    /// The first slot's mpv handle, created on a helper thread while Wayland and
+    /// EGL come up. `None` once slot 0 exists or when the prewarm thread could
+    /// not start.
+    prewarm: Option<MpvPrewarm>,
+    /// The deferred second slot's mpv handle, being created off the worker
+    /// thread. Polled once per pass so slot 0 keeps rendering.
+    slot1_init: Option<MpvPrewarm>,
     /// Per-stage durations of the worker pass in flight, reset each pass. Only
     /// read when a pass is slow, so it stays allocation-free at 500 Hz.
     trace: Vec<(&'static str, f64)>,
@@ -319,7 +339,18 @@ impl Worker {
         // The context is already current (it had to be before the glow
         // context was built); every mpv render and FBO/fence call below runs
         // on it.
-        if !self.create_slot(0)? {
+        let prewarm = self.prewarm.take();
+        let prewarmed = match prewarm {
+            Some(init) => match init.take() {
+                Ok(mpv) => Some(mpv),
+                Err(error) => {
+                    tracing::warn!(%error, "mpv prewarm failed; creating slot 0 now");
+                    None
+                }
+            },
+            None => None,
+        };
+        if !self.create_slot(0, prewarmed)? {
             // The UI already got `InitFailed`; there is nothing to play.
             return Ok(());
         }
@@ -359,6 +390,7 @@ impl Worker {
             let stage = Instant::now();
             self.service_slots();
             self.phase("service_slots", stage);
+            self.poll_slot1();
             let stage = Instant::now();
             self.prime_preloads(Instant::now());
             self.poll_publishes();
@@ -413,14 +445,27 @@ impl Worker {
             .push((name, started.elapsed().as_secs_f64() * 1000.0));
     }
 
-    /// Create the idle second player on request and drain any preload that was
-    /// queued while it did not exist. Idempotent.
+    /// Ensure the idle second player exists, then drain any preload that was
+    /// queued while it did not. The mpv handle is built on a helper thread so
+    /// the worker keeps rendering slot 0 while it is created (an in-line
+    /// `mpv_create` + option setup stalls the video for tens of ms). Idempotent.
     fn warm_slot1(&mut self) {
-        if self.slots.get(1).and_then(Option::as_ref).is_none()
-            && let Err(error) = self.create_slot(1)
-        {
-            tracing::warn!(%error, "cannot create the deferred second mpv slot");
+        if self.slots.get(1).and_then(Option::as_ref).is_none() && self.slot1_init.is_none() {
+            match MpvPrewarm::start(&self.hwdec, &self.cache_dir) {
+                Some(init) => {
+                    startup::mark("slot 1 handle requested");
+                    self.slot1_init = Some(init);
+                }
+                None => {
+                    // The helper thread could not start; fall back to the
+                    // synchronous path rather than never having a second slot.
+                    if let Err(error) = self.create_slot(1, None) {
+                        tracing::warn!(%error, "cannot create the deferred second mpv slot");
+                    }
+                }
+            }
         }
+        self.poll_slot1();
         if self.incoming.is_none()
             && let Some(next) = self.queued_next.clone()
         {
@@ -428,8 +473,31 @@ impl Worker {
         }
     }
 
-    fn create_slot(&mut self, index: usize) -> Result<bool, GlError> {
-        match self.new_slot() {
+    /// Install the deferred second slot once its pre-created handle arrives.
+    fn poll_slot1(&mut self) {
+        let Some(init) = self.slot1_init.as_mut() else {
+            return;
+        };
+        let Some(result) = init.try_take() else {
+            return;
+        };
+        self.slot1_init = None;
+        match result {
+            Ok(mpv) => {
+                if let Err(error) = self.create_slot(1, Some(mpv)) {
+                    tracing::warn!(%error, "cannot install the deferred second mpv slot");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot create the deferred second mpv slot");
+            }
+        }
+    }
+
+    /// Install slot `index`, reusing a handle from a [`MpvPrewarm`] when one
+    /// finished in time. `prewarmed` is the already-resolved handle.
+    fn create_slot(&mut self, index: usize, prewarmed: Option<Mpv>) -> Result<bool, GlError> {
+        match self.new_slot(prewarmed) {
             Ok(slot) => {
                 startup::mark(if index == 0 {
                     "slot 0 ready"
@@ -453,49 +521,14 @@ impl Worker {
         }
     }
 
-    fn new_slot(&mut self) -> Result<Slot, VideoError> {
+    fn new_slot(&mut self, prewarmed: Option<Mpv>) -> Result<Slot, VideoError> {
         let wake_tx = self.command_tx.clone();
         let hwdec = self.hwdec.clone();
-        let mpv_cache = self.mpv_cache_dir();
         let init_started = Instant::now();
-        let mut mpv = Mpv::with_initializer(|init| {
-            // Isolation: no user config, no scripts, no network, no terminal,
-            // no key bindings, no OSC. The greeter is not a general player.
-            init.set_option("config", false)?;
-            init.set_option("load-scripts", false)?;
-            init.set_option("ytdl", false)?;
-            init.set_option("terminal", false)?;
-            init.set_option("input-default-bindings", false)?;
-            init.set_option("input-vo-keyboard", false)?;
-            init.set_option("osc", false)?;
-            init.set_option("idle", true)?;
-            init.set_option("vo", "libmpv")?;
-            init.set_option("gpu-api", "opengl")?;
-            init.set_option("hwdec", hwdec)?;
-            // The UI frame callback is the only clock: never block inside
-            // `render` waiting for a display time.
-            init.set_option("video-timing-offset", 0.0)?;
-            init.set_option("audio-display", false)?;
-            // Audio is not opened until the supervisor's gate opens.
-            init.set_option("ao", "null")?;
-            init.set_option("audio", "no")?;
-            init.set_option("mute", true)?;
-            init.set_option("volume", 0i64)?;
-            // Video pacing: the UI's frame callback is the only present clock,
-            // so resample the picture to the display. Everything else is left
-            // at mpv's defaults (scale/cscale/dscale, dithering, debanding,
-            // HDR analysis, readahead) so playback looks and paces like plain
-            // `mpv`; the greeter must not be the softest player on the machine.
-            init.set_option("video-sync", "display-resample")?;
-            // Shader compile is the biggest first-frame cost. Keep it in a
-            // dedicated, persistent cache so a second player (and later runs)
-            // reuse it, independent of the poster cache.
-            init.set_option("gpu-shader-cache", true)?;
-            if let Some(dir) = mpv_cache {
-                init.set_option("gpu-shader-cache-dir", dir.to_string_lossy().into_owned())?;
-            }
-            Ok(())
-        })?;
+        let mut mpv = match prewarmed {
+            Some(mpv) => mpv,
+            None => create_mpv(&hwdec, mpv_cache_dir(&self.cache_dir))?,
+        };
         // Watch the video size, so the worker sizes its FBO from an event
         // instead of a `get_property` on the render path (that read blocked the
         // worker for ~200 ms while mpv reconfigured the video chain).
@@ -632,20 +665,6 @@ impl Worker {
             mistimed_count: 0,
             vf_fps: 0.0,
         })
-    }
-
-    fn mpv_cache_dir(&self) -> Option<PathBuf> {
-        // A dedicated shader-cache directory, independent of the poster cache
-        // (which is only present when posters are enabled). Slot 1 must hit the
-        // same cache slot 0 wrote, whatever the poster setting, or every
-        // hand-over recompiles mpv's shaders inside the worker pass.
-        let base = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
-        match base {
-            Some(base) => Some(base.join("qgreet/mpv")),
-            None => self.cache_dir.clone(),
-        }
     }
 
     fn handle(&mut self, command: Command) -> bool {
@@ -1473,6 +1492,24 @@ impl Worker {
             published.vf_fps = slot.vf_fps;
             published.pts_ms = slot.pts_ms;
         }
+        let second_exists =
+            self.slots.get(1).and_then(Option::as_ref).is_some() || self.slot1_init.is_some();
+        let (duration_ms, needs_second) = match active {
+            Some(slot) => {
+                let duration_ms = slot.duration.map(|seconds| (seconds * 1000.0) as i64);
+                let wants_next = slot.more_plays() || slot.next.is_some();
+                let needs_second = second_player_due(
+                    duration_ms,
+                    slot.time_pos_ms(now),
+                    wants_next,
+                    second_exists,
+                );
+                (duration_ms, needs_second)
+            }
+            None => (None, false),
+        };
+        published.duration_ms = duration_ms;
+        published.needs_second = needs_second;
         published.generation = published.generation.saturating_add(1);
     }
 
@@ -1885,6 +1922,28 @@ fn more_plays(loops: u32, plays_done: u32) -> bool {
     loops == 0 || plays_done.saturating_add(1) < loops
 }
 
+/// Whether the idle second player must exist now: the active clip is within
+/// `SLOT1_PRELOAD_LEAD_MS` of its reported end and something follows it (another
+/// play of the same file, or a next file the supervisor named).
+///
+/// An unknown duration (mpv has not reported one yet) or an unknown position
+/// (still `-1`) never triggers it, so the second mpv init can never land during
+/// slot 0's first decode — the startup stall this work removes. `second_exists`
+/// keeps it a one-shot.
+fn second_player_due(
+    duration_ms: Option<i64>,
+    time_pos_ms: i64,
+    wants_next: bool,
+    second_exists: bool,
+) -> bool {
+    if second_exists || !wants_next {
+        return false;
+    }
+    duration_ms
+        .map(|duration| duration - time_pos_ms)
+        .is_some_and(|remaining| remaining <= SLOT1_PRELOAD_LEAD_MS)
+}
+
 /// The serial a retiring slot must report because mpv's own end-of-file event
 /// was lost, or `None` when nothing needs to be reported.
 ///
@@ -2137,16 +2196,148 @@ fn ensure_fbo(
     Ok(())
 }
 
+/// A dedicated shader-cache directory, independent of the poster cache (which is
+/// only present when posters are enabled). Slot 1 must hit the same cache slot 0
+/// wrote, whatever the poster setting, or every hand-over recompiles mpv's
+/// shaders inside the worker pass.
+fn mpv_cache_dir(cache_dir: &Option<PathBuf>) -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
+    match base {
+        Some(base) => Some(base.join("qgreet/mpv")),
+        None => cache_dir.clone(),
+    }
+}
+
+/// Create an isolated mpv handle. Both slots use this (the first one off the
+/// renderer's critical path, via [`MpvPrewarm`]); everything is locked down:
+/// no user config, no scripts, no network, no terminal, no key bindings, no OSC.
+fn create_mpv(hwdec: &str, mpv_cache: Option<PathBuf>) -> Result<Mpv, VideoError> {
+    let mpv = Mpv::with_initializer(|init| {
+        init.set_option("config", false)?;
+        init.set_option("load-scripts", false)?;
+        init.set_option("ytdl", false)?;
+        init.set_option("terminal", false)?;
+        init.set_option("input-default-bindings", false)?;
+        init.set_option("input-vo-keyboard", false)?;
+        init.set_option("osc", false)?;
+        init.set_option("idle", true)?;
+        init.set_option("vo", "libmpv")?;
+        init.set_option("gpu-api", "opengl")?;
+        init.set_option("hwdec", hwdec)?;
+        // The UI frame callback is the only clock: never block inside `render`
+        // waiting for a display time.
+        init.set_option("video-timing-offset", 0.0)?;
+        init.set_option("audio-display", false)?;
+        // Audio is not opened until the supervisor's gate opens.
+        init.set_option("ao", "null")?;
+        init.set_option("audio", "no")?;
+        init.set_option("mute", true)?;
+        init.set_option("volume", 0i64)?;
+        // Video pacing: the UI's frame callback is the only present clock, so
+        // resample the picture to the display. Everything else is left at mpv's
+        // defaults (scale/cscale/dscale, dithering, debanding, HDR analysis,
+        // readahead) so playback looks and paces like plain `mpv`; the greeter
+        // must not be the softest player on the machine.
+        init.set_option("video-sync", "display-resample")?;
+        // Shader compile is the biggest first-frame cost. Keep it in a
+        // dedicated, persistent cache so a second player (and later runs) reuse
+        // it, independent of the poster cache.
+        init.set_option("gpu-shader-cache", true)?;
+        if let Some(dir) = mpv_cache {
+            init.set_option("gpu-shader-cache-dir", dir.to_string_lossy().into_owned())?;
+        }
+        Ok(())
+    })?;
+    Ok(mpv)
+}
+
+/// How long the worker waits for a pre-created mpv handle before giving up and
+/// building one in place. A stuck libmpv must never hang the worker.
+const PREWARM_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// An mpv handle being built on a helper thread. libmpv's `Mpv` is `Send`, so
+/// the worker takes it over and only pays render-context creation on its own
+/// thread. Keeping the handle off the worker's critical path removes the
+/// tens-of-ms stall a second `mpv_create` would add mid-playback.
+pub(crate) struct MpvPrewarm {
+    rx: Receiver<Result<Mpv, String>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MpvPrewarm {
+    pub(crate) fn start(hwdec: &str, cache_dir: &Option<PathBuf>) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hwdec = hwdec.to_owned();
+        let cache_dir = mpv_cache_dir(cache_dir);
+        let builder = std::thread::Builder::new().name("mpv-prewarm".into());
+        match builder.spawn(move || {
+            let result = create_mpv(&hwdec, cache_dir).map_err(|error| error.to_string());
+            ignore_result(tx.send(result));
+        }) {
+            Ok(join) => Some(Self {
+                rx,
+                join: Some(join),
+            }),
+            Err(error) => {
+                tracing::warn!(%error, "cannot start the mpv prewarm thread");
+                None
+            }
+        }
+    }
+
+    /// The handle if the helper thread has already finished, else `None`.
+    pub(crate) fn try_take(&mut self) -> Option<Result<Mpv, String>> {
+        match self.rx.try_recv() {
+            Ok(result) => {
+                self.join();
+                Some(result)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.join();
+                Some(Err("the mpv prewarm thread stopped".to_owned()))
+            }
+        }
+    }
+
+    /// Block until the handle is ready, bounded so a stuck libmpv cannot hang.
+    pub(crate) fn take(mut self) -> Result<Mpv, String> {
+        let result = match self.rx.recv_timeout(PREWARM_TIMEOUT) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err("the mpv prewarm timed out".to_owned()),
+            Err(RecvTimeoutError::Disconnected) => Err("the mpv prewarm thread stopped".to_owned()),
+        };
+        self.join();
+        result
+    }
+
+    fn join(&mut self) {
+        if let Some(join) = self.join.take() {
+            ignore_result(join.join());
+        }
+    }
+}
+
 /// Spawn the worker. Returns its command channel and the thread handle.
+/// The worker's mpv inputs: the shader-cache directory and an optional
+/// pre-created first handle. Bundled so `spawn` keeps a readable parameter list.
+pub(super) struct MpvInit {
+    pub(super) cache_dir: Option<PathBuf>,
+    pub(super) prewarm: Option<MpvPrewarm>,
+}
+
 pub(super) fn spawn(
     context: glutin::context::NotCurrentContext,
     display: &'static glutin::display::Display,
     display_ptr: usize,
-    cache_dir: Option<PathBuf>,
+    mpv_init: MpvInit,
     shared: Arc<Shared>,
     events: Sender<Event>,
     wakeup: Wakeup,
 ) -> Result<(Sender<Command>, std::thread::JoinHandle<()>), std::io::Error> {
+    let MpvInit { cache_dir, prewarm } = mpv_init;
     let (command_tx, command_rx) = std::sync::mpsc::channel();
     let worker_tx = command_tx.clone();
     let handle = std::thread::Builder::new()
@@ -2201,6 +2392,8 @@ pub(super) fn spawn(
                 max_service_ms: 0.0,
                 slow_services: 0,
                 first_video_published: false,
+                prewarm,
+                slot1_init: None,
                 trace: Vec::new(),
             };
             let events = worker.events.clone();
@@ -2228,7 +2421,29 @@ pub(super) fn spawn(
 mod tests {
     use super::{
         boundary_due, boundary_remaining, crossfade_gains, more_plays, retired_serial_to_report,
+        second_player_due,
     };
+
+    #[test]
+    fn the_second_player_is_only_due_near_the_end_of_a_repeating_clip() {
+        // A single-play clip with no named next never needs it.
+        assert!(!second_player_due(Some(3000), 500, false, false));
+        // A repeating clip mid-play is not due yet.
+        assert!(!second_player_due(Some(3000), 400, true, false));
+        // Within the lead of the end, it is.
+        assert!(second_player_due(Some(3000), 600, true, false));
+        // Exactly at the lead boundary counts.
+        assert!(second_player_due(Some(3000), 500, true, false));
+        // An unknown duration never triggers it: the clip has not reported its
+        // length, so the second player would be created during startup.
+        assert!(!second_player_due(None, 0, true, false));
+        // A negative (unknown) position is never due.
+        assert!(!second_player_due(Some(3000), -1, true, false));
+        // Already created (or being created): never again.
+        assert!(!second_player_due(Some(3000), 2900, true, true));
+        // A named next file still waits for the lead, not the whole clip.
+        assert!(!second_player_due(Some(3000), 0, true, false));
+    }
 
     #[test]
     fn plays_remaining_matches_the_playback_setting() {

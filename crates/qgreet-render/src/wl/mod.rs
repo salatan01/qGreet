@@ -78,10 +78,13 @@ const TICK: Duration = Duration::from_millis(16);
 /// and re-arm: a compositor may stop callbacks for an occluded surface, and
 /// the card must not freeze when it becomes visible again.
 const CALLBACK_STALL: Duration = Duration::from_millis(200);
-/// How long the first live video must hold before slot 1 is created and warmed.
-/// Creating the second mpv player during the first video's startup steals CPU
-/// and GPU from its first frame; the design allows 0.5–1 s, so 750 ms.
-const WARM_SLOT1_DELAY: Duration = Duration::from_millis(750);
+/// How long the first live video must hold before a lazy slot-1 warm-up is even
+/// considered. This is a safety floor for a very short clip, not the trigger:
+/// the worker decides when the second player is *needed* (within
+/// `SLOT1_PRELOAD_LEAD_MS` of the clip's end). Creating it only then keeps a
+/// second mpv init and render-context creation out of slot 0's first decode and
+/// out of the whole first seconds of playback.
+const WARM_SLOT1_FLOOR: Duration = Duration::from_millis(400);
 /// When to start the off-thread card-text prewarm at the latest. The prewarm
 /// waits for the first live video frame so its CPU burst cannot compete with
 /// mpv's startup (measured to push a startup frame past the two-interval
@@ -505,7 +508,14 @@ pub(crate) fn run(args: cli::Args, start: Instant) -> i32 {
     let fault = faults::from_env();
     faults::arm(fault);
 
-    let mut client = match Client::connect(&args, fault, start) {
+    // Start building the first mpv handle on a helper thread before Wayland and
+    // EGL come up: `Client::connect` is where the ~100 ms EGL display and
+    // round-trip happen, and the handle would otherwise be created after them,
+    // serially. The worker takes it over and only creates the render context.
+    startup::mark("mpv prewarm started");
+    let prewarm = video::start_prewarm(&args.cache_dir);
+
+    let mut client = match Client::connect(&args, fault, start, prewarm) {
         Ok(client) => client,
         Err(setup) => return setup.code(),
     };
@@ -527,7 +537,12 @@ struct Client {
 }
 
 impl Client {
-    fn connect(args: &cli::Args, fault: Option<Fault>, start: Instant) -> Result<Self, Setup> {
+    fn connect(
+        args: &cli::Args,
+        fault: Option<Fault>,
+        start: Instant,
+        prewarm: Option<video::MpvPrewarm>,
+    ) -> Result<Self, Setup> {
         let conn = match Connection::connect_to_env() {
             Ok(conn) => conn,
             Err(error) => {
@@ -604,6 +619,13 @@ impl Client {
         // EGL talks to the real libwayland display; the pointer is valid for as
         // long as the connection lives, which outlives every GL object.
         let display_ptr = conn.backend().display_ptr().cast::<c_void>();
+        // Flush the registry binds before the (100 ms+) EGL display comes up so
+        // the compositor sends output/seat events while EGL initializes; the
+        // round-trip in `start` then has nothing left to wait for. A flush that
+        // fails is not fatal: the connection is checked again on the round-trip.
+        if let Err(error) = conn.flush() {
+            tracing::warn!(%error, "could not flush the Wayland connection before EGL init");
+        }
         startup::mark("globals bound");
         let mut gl = match Gl::new(display_ptr) {
             Ok(gl) => gl,
@@ -622,14 +644,19 @@ impl Client {
             .first_video
             .as_ref()
             .map(|path| (path.to_string_lossy().into_owned(), args.loops));
-        let (video, video_init_error) =
-            match Video::new(&mut gl, display_ptr, args.cache_dir.clone(), first_video) {
-                Ok(video) => (Some(video), None),
-                Err(error) => {
-                    tracing::error!(%error, "mpv is unavailable; keeping the gradient");
-                    (None, Some(error.to_string()))
-                }
-            };
+        let (video, video_init_error) = match Video::new(
+            &mut gl,
+            display_ptr,
+            args.cache_dir.clone(),
+            first_video,
+            prewarm,
+        ) {
+            Ok(video) => (Some(video), None),
+            Err(error) => {
+                tracing::error!(%error, "mpv is unavailable; keeping the gradient");
+                (None, Some(error.to_string()))
+            }
+        };
         startup::mark("video handle ready");
 
         // The poster is loaded before the first frame so the video looks
@@ -1440,13 +1467,19 @@ impl State {
         if self.poster_started.is_some() || self.dip.is_some() || self.title_dip.is_some() {
             redraw = true;
         }
-        // Slot 1 (the idle second player) is created only after the first live
-        // frame has been presented and held for `WARM_SLOT1_DELAY`, so its mpv
-        // init never competes with slot 0's first decode. An unlock or a switch
-        // tears the greeter down or re-plays, so the first-frame time is a safe
-        // "held" approximation.
-        if slot1_due(self.first_video_at, self.warm_slot1_sent, now)
-            && let Some(video) = self.video.as_ref()
+        // Slot 1 (the idle second player) is created only when the worker says
+        // it is actually needed — the active clip is within
+        // `SLOT1_PRELOAD_LEAD_MS` of its end (or the supervisor named a next
+        // file) — and only once. The worker gates this on the clip's own
+        // reported duration, so the second mpv init never competes with slot 0's
+        // first decode; the floor is only a guard for a sub-second clip.
+        if let Some(video) = self.video.as_ref()
+            && slot1_due(
+                self.first_video_at,
+                self.warm_slot1_sent,
+                video.needs_second_player(),
+                now,
+            )
         {
             video.warm_slot1();
             self.warm_slot1_sent = true;
@@ -2247,14 +2280,21 @@ fn pane_is_ready(frame_ready: bool, callback_armed: bool, since_present: Duratio
     frame_ready || !callback_armed || since_present >= CALLBACK_STALL
 }
 
-/// Whether the idle second player should be created now. The design (see the
-/// task plan) allows it only after the first live frame has *held* for
-/// `WARM_SLOT1_DELAY`, and only once: an earlier creation puts a second mpv
-/// init on top of slot 0's first decode, which is exactly the startup cost this
-/// work removes. No first live frame yet means no warm-up.
-fn slot1_due(first_video_at: Option<Instant>, already_sent: bool, now: Instant) -> bool {
+/// Whether the lazy second player should be created now. `needs_second` is the
+/// worker's decision that the active clip is close enough to its end (or has a
+/// known next file) that slot 1 must exist; the UI only adds the one-shot latch
+/// and a small floor after the first live frame. An unlock or a switch tears the
+/// greeter down or re-plays, so a first-frame time that never advances means the
+/// warm-up was never needed and never happens.
+fn slot1_due(
+    first_video_at: Option<Instant>,
+    already_sent: bool,
+    needs_second: bool,
+    now: Instant,
+) -> bool {
     !already_sent
-        && first_video_at.is_some_and(|at| now.saturating_duration_since(at) >= WARM_SLOT1_DELAY)
+        && needs_second
+        && first_video_at.is_some_and(|at| now.saturating_duration_since(at) >= WARM_SLOT1_FLOOR)
 }
 
 /// Indices of the advertised outputs the `monitors` config asks for, in
@@ -2852,7 +2892,7 @@ delegate_dispatch2!(State);
 #[cfg(test)]
 mod tests {
     use super::{
-        Exit, ScaleMode, WARM_SLOT1_DELAY, batch_exit, capability_counts, first_exit, ipc_reader,
+        Exit, ScaleMode, WARM_SLOT1_FLOOR, batch_exit, capability_counts, first_exit, ipc_reader,
         pane_is_ready, selected_indices, slot1_due,
     };
     use crate::ipc::Ipc;
@@ -2864,23 +2904,29 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn slot1_waits_for_the_first_live_frame_to_hold() {
+    fn slot1_waits_until_the_worker_says_it_is_needed() {
         let t0 = Instant::now();
-        // No live frame yet: slot 1 must not exist, or its mpv init would sit
-        // on top of slot 0's first decode.
-        assert!(!slot1_due(None, false, t0));
-        // A live frame just arrived: through the stable delay, still not due.
-        assert!(!slot1_due(Some(t0), false, t0 + Duration::from_millis(400)));
-        // One millisecond short of `WARM_SLOT1_DELAY`: still not due.
+        // No live frame yet: never create it, even if the worker asked, or its
+        // mpv init would sit on top of slot 0's first decode.
+        assert!(!slot1_due(None, false, true, t0));
+        // Live, but the worker does not need a second player yet: still not due.
         assert!(!slot1_due(
             Some(t0),
             false,
-            t0 + WARM_SLOT1_DELAY - Duration::from_millis(1)
+            false,
+            t0 + Duration::from_secs(20)
         ));
-        // Held for the whole delay: now its warm-up may start.
-        assert!(slot1_due(Some(t0), false, t0 + WARM_SLOT1_DELAY));
+        // The worker now needs it, but the floor has not elapsed: not due.
+        assert!(!slot1_due(
+            Some(t0),
+            false,
+            true,
+            t0 + WARM_SLOT1_FLOOR - Duration::from_millis(1)
+        ));
+        // Needed, live, floor elapsed: its warm-up may start.
+        assert!(slot1_due(Some(t0), false, true, t0 + WARM_SLOT1_FLOOR));
         // Already warmed: never a second time.
-        assert!(!slot1_due(Some(t0), true, t0 + WARM_SLOT1_DELAY * 10));
+        assert!(!slot1_due(Some(t0), true, true, t0 + WARM_SLOT1_FLOOR * 10));
     }
 
     #[test]

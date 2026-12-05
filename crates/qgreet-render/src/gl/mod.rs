@@ -7,6 +7,7 @@
 use std::num::NonZeroU32;
 use std::time::Instant;
 
+use crate::startup;
 use crate::ui::theme;
 use glow::HasContext;
 use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
@@ -70,6 +71,19 @@ pub(crate) struct Gl {
 /// every time would force a pipeline flush; an error stays latched until it is
 /// read, so a slower cadence still catches every one.
 const GL_ERROR_CHECK_INTERVAL: u32 = 30;
+
+/// The six linked shader programs. A surface compiles them on its own context;
+/// the struct keeps the six ids together so one VAO can serve every draw (every
+/// vertex shader derives its corners from `gl_VertexID`).
+#[derive(Clone, Copy)]
+struct Programs {
+    gradient: glow::Program,
+    texture: glow::Program,
+    ui_shape: glow::Program,
+    ui_text: glow::Program,
+    glass: glow::Program,
+    blur: glow::Program,
+}
 
 /// Report latched GL errors. `glGetError` clears one error per call, so drain a
 /// bounded number and never spin on a broken driver. Errors are never fatal:
@@ -142,6 +156,7 @@ impl Gl {
         // process exits after the greeter, so leaking it is the simplest
         // lifetime that is actually true.
         let display: &'static Display = Box::leak(Box::new(display));
+        startup::mark("egl display");
 
         // The greeter is an opaque window: prefer an EGL config with no alpha
         // channel so the compositor can never show the desktop through an
@@ -154,6 +169,7 @@ impl Gl {
             color_buffer = ?config.color_buffer_type(),
             "EGL config"
         );
+        startup::mark("egl config");
 
         // A context with no surface, used only as the share source. Creating it
         // first means every real context can share unconditionally.
@@ -172,6 +188,7 @@ impl Gl {
             )
         };
         tracing::info!(%vendor, %renderer, %version, "OpenGL context");
+        startup::mark("egl share current");
         let share = current.make_not_current()?;
 
         Ok(Self {
@@ -238,6 +255,7 @@ impl Gl {
         // Share the group with the surfaceless context created in `new`.
         let (not_current, api) = create_context(self.display, &self.config, self.share.as_ref())?;
         let current = not_current.make_current(&surface)?;
+        startup::mark("surface context");
         // Pace purely on `wl_surface.frame` callbacks: a non-zero swap interval
         // would throttle a second time and make a 60 Hz callback look like
         // 30 Hz. A failure only risks tearing, so it is logged, never fatal.
@@ -249,12 +267,24 @@ impl Gl {
         let gl = unsafe {
             glow::Context::from_loader_function_cstr(|name| self.display.get_proc_address(name))
         };
-        let (program, vao) = build_gradient(&gl, api)?;
-        let texture_program = build_texture(&gl, api)?;
-        let ui_shape_program = build_ui_shape(&gl, api)?;
-        let ui_text_program = build_ui_text(&gl, api)?;
-        let glass_program = build_glass(&gl, api)?;
-        let blur_program = build_blur(&gl, api)?;
+        // All six programs are built here, on the surface context that will draw
+        // them. (An earlier attempt compiled them on a helper context in the
+        // share group to overlap this; measured on the ADL GT2 it added ~40 ms:
+        // the driver serialises the two contexts and the helper pays its own
+        // lazy GL init, so the inline path is both shorter and simpler.)
+        let programs = build_all_programs(&gl, api)?;
+        let Programs {
+            gradient: program,
+            texture: texture_program,
+            ui_shape: ui_shape_program,
+            ui_text: ui_text_program,
+            glass: glass_program,
+            blur: blur_program,
+        } = programs;
+        // SAFETY: the surface context is current. Every vertex shader derives
+        // its corners from `gl_VertexID`, so one empty VAO serves all draws.
+        let vao = unsafe { gl.create_vertex_array().map_err(GlError::Gl)? };
+        startup::mark("surface programs");
         // SAFETY: the context is current and all programs are linked.
         let (gradient_alpha, texture_tex, texture_uv, texture_alpha) = unsafe {
             (
@@ -283,6 +313,7 @@ impl Gl {
             None
         };
         let not_current = current.make_not_current()?;
+        startup::mark("surface ready");
 
         Ok(SurfaceGl {
             surface,
@@ -938,16 +969,26 @@ fn texture_fragment_source(api: Api) -> String {
     format!("{header}out vec4 frag_color;\n{TEXTURE_FRAGMENT_BODY}")
 }
 
-fn build_gradient(
-    gl: &glow::Context,
-    api: Api,
-) -> Result<(glow::Program, glow::VertexArray), GlError> {
+fn build_gradient(gl: &glow::Context, api: Api) -> Result<glow::Program, GlError> {
     build_program(gl, api, &fragment_source(api))
 }
 
 fn build_texture(gl: &glow::Context, api: Api) -> Result<glow::Program, GlError> {
-    let (program, _vao) = build_program(gl, api, &texture_fragment_source(api))?;
-    Ok(program)
+    build_program(gl, api, &texture_fragment_source(api))
+}
+
+/// Build all six programs on the current context. The caller owns the single
+/// VAO every draw shares; these return programs only (a VAO is per-context and
+/// not shared, so building one here would just leak it).
+fn build_all_programs(gl: &glow::Context, api: Api) -> Result<Programs, GlError> {
+    Ok(Programs {
+        gradient: build_gradient(gl, api)?,
+        texture: build_texture(gl, api)?,
+        ui_shape: build_ui_shape(gl, api)?,
+        ui_text: build_ui_text(gl, api)?,
+        glass: build_glass(gl, api)?,
+        blur: build_blur(gl, api)?,
+    })
 }
 
 // --- Glass card and text quads -------------------------------------------------
@@ -1056,15 +1097,11 @@ fn ui_text_fragment_source(api: Api) -> String {
 }
 
 fn build_ui_shape(gl: &glow::Context, api: Api) -> Result<glow::Program, GlError> {
-    let (program, _vao) =
-        build_program_with(gl, &ui_vertex_source(api), &shape_fragment_source(api))?;
-    Ok(program)
+    build_program_with(gl, &ui_vertex_source(api), &shape_fragment_source(api))
 }
 
 fn build_ui_text(gl: &glow::Context, api: Api) -> Result<glow::Program, GlError> {
-    let (program, _vao) =
-        build_program_with(gl, &ui_vertex_source(api), &ui_text_fragment_source(api))?;
-    Ok(program)
+    build_program_with(gl, &ui_vertex_source(api), &ui_text_fragment_source(api))
 }
 
 // --- Glass (dual-Kawase blur + composite) --------------------------------------
@@ -1177,21 +1214,18 @@ fn blur_fragment_source(api: Api) -> String {
 }
 
 fn build_glass(gl: &glow::Context, api: Api) -> Result<glow::Program, GlError> {
-    let (program, _vao) =
-        build_program_with(gl, &glass_vertex_source(api), &glass_fragment_source(api))?;
-    Ok(program)
+    build_program_with(gl, &glass_vertex_source(api), &glass_fragment_source(api))
 }
 
 fn build_blur(gl: &glow::Context, api: Api) -> Result<glow::Program, GlError> {
-    let (program, _vao) = build_program_with(gl, &vertex_source(api), &blur_fragment_source(api))?;
-    Ok(program)
+    build_program_with(gl, &vertex_source(api), &blur_fragment_source(api))
 }
 
 fn build_program(
     gl: &glow::Context,
     api: Api,
     fragment_source: &str,
-) -> Result<(glow::Program, glow::VertexArray), GlError> {
+) -> Result<glow::Program, GlError> {
     build_program_with(gl, &vertex_source(api), fragment_source)
 }
 
@@ -1199,7 +1233,7 @@ fn build_program_with(
     gl: &glow::Context,
     vertex_source: &str,
     fragment_source: &str,
-) -> Result<(glow::Program, glow::VertexArray), GlError> {
+) -> Result<glow::Program, GlError> {
     // SAFETY: a context is current, and the shader sources are static strings.
     unsafe {
         let program = gl.create_program().map_err(GlError::Gl)?;
@@ -1228,8 +1262,7 @@ fn build_program_with(
         gl.delete_shader(vertex);
         gl.delete_shader(fragment);
 
-        let vao = gl.create_vertex_array().map_err(GlError::Gl)?;
-        Ok((program, vao))
+        Ok(program)
     }
 }
 

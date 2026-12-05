@@ -14,6 +14,18 @@
 
 mod worker;
 
+pub(crate) use worker::MpvPrewarm;
+
+/// Start building slot 0's mpv handle on a helper thread, before the Wayland
+/// connection and EGL come up. The handle is `Send`, so the worker takes it over
+/// and pays only render-context creation on its own thread; the pre-warm
+/// overlaps `Client::connect` and is what lets the first live frame land without
+/// a `mpv_create` stall on the critical path. Returns `None` if the thread
+/// cannot start (the worker then builds the handle inline).
+pub(crate) fn start_prewarm(cache_dir: &Option<PathBuf>) -> Option<MpvPrewarm> {
+    worker::MpvPrewarm::start(worker::DEFAULT_HWDEC, cache_dir)
+}
+
 use std::ffi::c_void;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -25,8 +37,8 @@ use qgreet_proto::poster::{self, Poster};
 use rustix::event::{EventfdFlags, eventfd};
 
 use crate::gl::{Gl, GlError, TextureRef};
+use crate::startup;
 use worker::{CROSSFADE, Command, Event, Published, Shared};
-
 /// Poster width (`docs/ARCHITECTURE.md` 5b): 640 px, aspect preserved.
 pub(crate) const POSTER_WIDTH: u32 = 640;
 /// Poster fade-in/out when the live video replaces it (5b).
@@ -212,16 +224,21 @@ impl Video {
         display_ptr: *mut c_void,
         cache_dir: Option<PathBuf>,
         first_video: Option<(String, u32)>,
+        prewarm: Option<worker::MpvPrewarm>,
     ) -> Result<Self, VideoError> {
         let wakeup = Wakeup::new()?;
         let shared = Arc::new(Shared::new());
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         let context = gl.create_video_context()?;
+        startup::mark("video context ready");
         let (commands, worker) = worker::spawn(
             context,
             gl.display(),
             display_ptr as usize,
-            cache_dir.clone(),
+            worker::MpvInit {
+                cache_dir: cache_dir.clone(),
+                prewarm,
+            },
             shared.clone(),
             event_tx,
             wakeup.clone(),
@@ -256,6 +273,13 @@ impl Video {
 
     pub(crate) fn serial(&self) -> u64 {
         self.serial
+    }
+
+    /// Whether the worker says the idle second player is now needed (the active
+    /// clip is within `SLOT1_PRELOAD_LEAD_MS` of its end or has a known next
+    /// file). The UI sends `WarmSlot1` once, and only if this is set.
+    pub(crate) fn needs_second_player(&self) -> bool {
+        self.published().needs_second
     }
 
     /// The file the title should describe, or `None` after a playback failure.
