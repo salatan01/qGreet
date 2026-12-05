@@ -83,3 +83,114 @@ box the observed ramp spans ~805 ms; it is frame-cadence bound, not a different 
 Two outputs: the two virtual sway outputs (`HEADLESS-1`, `HEADLESS-2`, both 640x360) showed
 the same frame; `compare -metric AE` = 10.99 pixels out of 230 400 (0.005 %), i.e. capture
 timing noise. This is simulated multi-output, not two physical monitors.
+
+## M6 - startup critical path (first swap, first live video, heavy-clip window)
+
+Hardware and build: 12th Gen Intel Core i5-1235U (Iris Xe), real GPU
+(`/dev/dri/renderD128`, `hwdec=vaapi`), release build (`cargo build --release -p qgreetd
+-p qgreet-render`), headless sway compositor at 1920x1080 (the owner's real niri session and
+normal desktop apps were running at the same time, so the GPU is shared). This rig is the
+"GPU path" the design calls safe: it never overlays the real login.
+
+Commands:
+
+```
+just build
+just startup-budget                 # 5 release supervised runs, first swap + first live video
+QGREET_BUDGET_RUNS=20 just startup-budget   # the larger sample quoted below
+just playback-quality               # part C: heavy 1080p60 clip, initial-window present gap
+just playback-check                 # primed start, crossfades, repeats
+just startup-freeze                 # 2-interval startup present pacing
+just scale-check                    # output-scale matrix
+just volume-check                   # startup volume, fake wpctl
+just check                          # fmt + clippy + nextest
+```
+
+### First compositor swap (`first_frame_ms`, renderer-relative)
+
+| sample | runs | `first_frame_ms` values | best |
+|---|---|---|---|
+| Task 2 | 5 | 230 (best) | 230 |
+| Task 3 | 5 | 457 163 223 274 171 | 163 |
+| Task 4, first | 5 | 405 200 323 232 302 | 200 |
+| Task 4 | 10 | 394 251 221 241 163 299 231 167 294 208 | 163 |
+| Task 4 | 20 | 420 174 164 246 205 210 303 208 177 197 202 377 214 364 221 210 226 206 229 194 | 164 |
+| Task 4, last | 5 | 210 234 223 255 204 | 204 |
+
+The `<= 150 ms` target is **not met**: the best seen is 163-164 ms over many runs. The
+headless compositor's configure round-trip (the gap from `surfaces created` to the committed
+swap) alone swings 20-210 ms with machine load; it is outside the renderer. The first frame
+pixels are correct on every run: `1920x1080 uniform rgb=(0,0,0) alpha=255`, `hidden=true`,
+`poster=false`, `video=false`.
+
+### First live video (`first_video_ms`, renderer-relative)
+
+| sample | runs | best | range |
+|---|---|---|---|
+| Task 3 | 5 | 302 | 302-730 |
+| Task 4, first | 5 | 369 | 369-617 |
+| Task 4 | 10 | 278 | 278-624 |
+| Task 4 | 20 | 344 | 344-736 |
+| Task 4, last | 5 | 353 | 353-458 |
+
+The `<= 300 ms` target is **not reliably demonstrated** on this rig: the best single run
+reached 278 ms, but the reliable best-of-20 is 344 ms, because `first_video_ms` inherits the
+same first-swap variance (decode itself adds ~100-225 ms on top of the swap). The regression
+cap in `tests/startup-budget.sh` is 400 ms = reliable best-of-20 (344 ms) + 50 ms rounded up
+(see `docs/DECISIONS.md` 2026-12-05). The authority for the `<= 300 ms` target is the owner's
+real-session layer-shell run (`docs/VERIFY-ON-HARDWARE.md`).
+
+### Per-stage trace (`t_ms`, shared `CLOCK_MONOTONIC`, from one release run)
+
+`t_ms` is the shared clock originated by `qgreetd`; the renderer-relative `first_frame_ms` /
+`first_video_ms` are the same values minus the renderer's entry `t_ms`.
+
+| stage | before M6 (design baseline) | after M6 (release run-1) | renderer-relative |
+|---|---|---|---|
+| renderer entry | — | `t_ms=166` | 0 |
+| egl ready | — | `t_ms=222` | 56 ms |
+| video/poster/ipc ready | — | `t_ms=224` | 58 ms |
+| first roundtrip / surfaces created | — | `t_ms=255` | 89 ms |
+| mpv render context + slot 0 ready | — | `t_ms=264` | 98 ms |
+| first compositor swap | 223-290 ms | `t_ms=376` (`first_frame_ms=210`) | 210 ms |
+| first live video published / presented | — | `t_ms=556` / `t_ms=572` (`first_video_ms=406`) | 406 ms |
+| card text prewarmed (off-thread) | ~45-58 ms synchronous, before the first swap | `t_ms=700` | 534 ms |
+| slot 1 created/warmed | before the first swap / before first video | first live + 750 ms | ~+750 ms |
+
+The two structural changes are the text prewarm (moved off the render thread to after the
+first live frame) and slot 1 (created only after the first live frame has held 750 ms). Both
+now sit outside the first-swap critical path; before M6 they were on it.
+
+### Heavy-clip initial visible window (`tests/playback-quality.sh` part C)
+
+`just playback-quality` part C plays the real 1080p60 clip through the supervisor at the
+eDP-1 geometry (1920x1080 buffer, fractional scale 1.25, native 1920x1080 video FBO,
+zero-copy VAAPI). The design bound is no present gap over two source intervals during the
+first live frame plus 1 s of playback. The gap is attributed as in `startup-freeze`
+(`frame_ms - callback_wall_ms`), so a compositor vblank miss does not count as a stall.
+
+| run | window present gaps | renderer-owed max | raw gap max | budget (`2*1000/vf_fps`) |
+|---|---|---|---|---|
+| Task 4, final | 61 | 17 ms | 33 ms | 33.333 ms |
+
+The renderer owed 17 ms (about one interval) — within the bound. The raw gap reached 33 ms
+and the run-wide worst `frame stats` window reached 80 ms; both are the headless compositor
+skipping vblanks and delivering the next callbacks bunched (`callback_wall_ms` 32-68 ms),
+not a renderer stall: `vo-delayed-frame-count=0`, `mistimed-frame-count=0`, and the mpv drop
+count is flat after the cold start. Before the Task 3 slot-1 deferral the same window carried
+a ~108 ms gap; deferring slot 1 removed it. Per-stage GPU cost on the same run: video p95
+3.05 ms, glass p95 0.18 ms, ui p95 3.87 ms, swap p95 2.23 ms (all under the 8.0 ms per-stage
+bound).
+
+### M6 check results (this commit)
+
+| command | result |
+|---|---|
+| `just check` | 122 passed, clippy clean |
+| `just startup-freeze` | PASS (owed <= 23 ms on all four cases) |
+| `just playback-check` | OK (seamless repeats, no gradient gap) |
+| `just playback-quality` | PASS (part C renderer-owed 17 ms <= 33.333 ms) |
+| `just scale-check` | PASS (1.0/1.25/1.5/2.0, mid-run change, two outputs) |
+| `just volume-check` | PASS (exact volume, never louder, mute rule holds) |
+| `just startup-budget` | first-swap `<= 150 ms` MISS (best 204 ms this run); first live `<= 400 ms` cap met |
+

@@ -2086,6 +2086,8 @@ impl State {
                         if std::env::var("QGREET_FRAME_TRACE").as_deref() == Ok("1") {
                             tracing::info!(
                                 elapsed_ms = startup::elapsed_ms(),
+                                frame_ms,
+                                callback_wall_ms,
                                 serial,
                                 hidden,
                                 poster = frame.poster.is_some(),

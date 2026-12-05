@@ -607,6 +607,7 @@ fixed what the numbers exposed; the boxes below are the owner's eye and the real
      decoder: slot=1 hwdec="vaapi"
      video FBO: video FBO pair created width=1920 height=1080
      zero-copy: vaapi (EGL dmabuf import via MPV_RENDER_PARAM_WL_DISPLAY), no readback path
+     first-live + 1 s window: 61 present gaps, renderer-owed max ~17 ms, raw present gap max ~33 ms (two-source-interval budget 33.333 ms)
      GPU video: p50=~1.6 ms, worst window p95=~2.8 ms, peak=~5 ms (~17% of the 16.667 ms budget)
      GPU glass: p50=~0.08 ms, ...
      GPU ui:    p50=~0.07 ms, ... (peaks on the once-per-second clock raster)
@@ -614,9 +615,11 @@ fixed what the numbers exposed; the boxes below are the owner's eye and the real
      slowest GL stage: ... (worst window p95=... ms, hard bound 8.0 ms)
    ```
 
-   `QGREET_QUALITY_STRICT=1 just playback-quality` is the strict run: it additionally
-   enforces the two-source-interval present-gap budget. Run both and paste the `== C` block
-   from each. If the strict run fails, keep the printed
+   `QGREET_QUALITY_STRICT=1 just playback-quality` is the strict run: the
+   two-source-interval present-gap bound over the first-live + 1 s window is now enforced by
+   default (on the renderer's owed share), and strict additionally requires zero presents to
+   miss 1.5 display intervals anywhere. Run both and paste the `== C` block from each. If the
+   strict run fails, keep the printed
    `logs kept in /tmp/qgreet-quality-*` directory and paste the `frame stats`, `gpu stage
    stats` and `mpv frame rendered` lines around the worst window.
 
@@ -677,3 +680,90 @@ fixed what the numbers exposed; the boxes below are the owner's eye and the real
    `niri msg output <name> scale 1.0` while the greeter is up; the card and text must
    re-raster sharp at the new scale with no jump and no crash (the agent proved the
    equivalent via `swaymsg`). Paste the journal lines and the `niri msg outputs` block.
+
+## M6 - startup critical path ([U])
+
+The design targets a clean dark first swap <= 150 ms and a first live video <= 300 ms on the
+owner's real login, plus a bounded heavy-clip startup window. The agent measured all of these
+on the headless-GPU rig (see `docs/PERF.md`): first swap best 163-164 ms (target **missed**),
+first live video best 278 ms / reliable best-of-20 344 ms (target not reliably demonstrated).
+The real login is the authority for both timing targets because the compositor round-trip on
+the headless rig is not representative.
+
+1. **Hardware startup trace** (`[U]`; windowed, safe). On the real GPU, run the release
+   supervisor against the real library and read the shared-clock trace:
+
+   ```
+   just build
+   QGREET_FRAME_TRACE=1 QGREET_DRY_VOLUME=1 \
+     XDG_STATE_HOME="$PWD/.dev/state" XDG_CACHE_HOME="$PWD/.dev/cache" \
+     QGREET_CONFIG="$PWD/dev/config.real.json" \
+     RUST_LOG="info,qgreet_render=debug" \
+     ./target/release/qgreetd --windowed 2>&1 | tee /tmp/qgreet-m6-startup.log
+   grep -E 'startup stage=|first frame presented|first live video presented|slot 1 (ready|warm)' \
+     /tmp/qgreet-m6-startup.log
+   ```
+
+   Report `first_frame_ms` (target <= 150) and `first_video_ms` (target <= 300), the shared
+   `t_ms` of each stage, and that `slot 1 ready` is at least 700 ms after
+   `first live video presented`. The first committed frame must be one solid dark frame only:
+   the first `frame trace` line must carry `hidden=true poster=false video=false`. Run it a
+   few times: the headless agent saw a 100+ ms swing run to run. Repeat against the installed
+   unit and paste both:
+
+   ```
+   systemctl --user restart qgreet
+   journalctl --user -u qgreet -b --since '2 min ago' -o cat | \
+     grep -E 'first frame presented|first live video presented|slot 1 ready'
+   ```
+
+2. **Startup text-upload hitch** (`[U]`; bounded overlay). With the text now shaped
+   off-thread after the first live frame, confirm no present interval over 33 ms is a text
+   upload and no run is rasterised on the render thread:
+
+   ```
+   RUST_LOG=info,qgreet_render=debug just dev-overlay 2>&1 | tee /tmp/qgreet-m6-prewarm.log
+   grep -nE 'asking the text shaper to prewarm|card text prewarmed|first live video presented|rasterised a text run' \
+     /tmp/qgreet-m6-prewarm.log
+   ```
+
+   Expect `card text prewarmed (off-thread)` **after** `first live video presented`, and no
+   `rasterised a text run` on the render thread after startup. If a frame over 33 ms lands
+   between them, paste the surrounding `frame trace` lines so the agent can attribute it.
+
+3. **Heavy-clip startup window** (`[U]`; headless, safe). `just playback-quality` part C plays
+   the real 1080p60 clip at the eDP-1 geometry and prints the first-live + 1 s window. Paste
+   the `== C` block, including the `first-live + 1 s window: ... renderer-owed max ... ms,
+   raw present gap max ... ms` line. The agent's bound is the renderer-owed share <= two
+   source intervals (measured 17 ms vs the 33.333 ms budget on the reference GPU); the raw
+   gap may exceed it because the headless compositor skips vblanks.
+
+4. **Real audio at the configured volume** (`[U]`; the real qgreet unit). The installed config
+   sets `"audio": true` and `"volume": 20`, so the greeter must bring the default sink to
+   exactly 20 %, never louder. Listen across a video start, then paste the sink state:
+
+   ```
+   systemctl --user restart qgreet
+   # listen once the video starts, then:
+   wpctl get-volume @DEFAULT_AUDIO_SINK@
+   ```
+
+   Paste the `wpctl get-volume` output (expect `Volume: 0.20`). If it is louder than 20 % or
+   the audio does not start, also paste:
+
+   ```
+   journalctl --user -u qgreet -b --since '1 min ago' -o cat | \
+     grep -E 'audio enabled|audio gate|volume|wpctl'
+   ```
+
+5. **Zero resident memory after unlock** (`[U]`; the real qgreet unit). After an unlock,
+   neither process may stay resident. Swipe up (or press Enter) to unlock, then check within a
+   second:
+
+   ```
+   pgrep -a qgreet; pgrep -a qgreet-render
+   ```
+
+   Expect no output (both exited with code 0). If either survives, paste its
+   `systemctl --user status qgreet` output and the last journal lines.
+

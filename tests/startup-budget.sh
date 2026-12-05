@@ -31,7 +31,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 FIRST_SWAP_CAP_MS="${QGREET_FIRST_SWAP_CAP_MS:-150}"
-LIVE_VIDEO_CAP_MS="${QGREET_LIVE_VIDEO_CAP_MS:-}"
+# Live-video regression cap = the achieved best + 50 ms. The headless
+# compositor's configure round-trip dominates the run-to-run swing (observed
+# 278-736 ms, best-of-20 344 ms), so the cap is taken from the reliable best-of-N
+# rather than a single lucky run; see docs/DECISIONS.md (2026-12-05, live-video
+# cap). Unset means report only.
+LIVE_VIDEO_CAP_MS="${QGREET_LIVE_VIDEO_CAP_MS:-400}"
 BUDGET_RUNS="${QGREET_BUDGET_RUNS:-5}"
 # A clean first swap is the dark clear; the gradient's darkest corner is ~20, so
 # anything at or below this on every channel counts as dark.
