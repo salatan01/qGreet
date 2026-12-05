@@ -758,21 +758,31 @@ rig are not representative.
 
 4. **Real audio at the configured volume** (`[U]`; the real qgreet unit). The installed config
    sets `"audio": true` and `"volume": 20`, so the greeter must bring the default sink to
-   exactly 20 %, never louder. Listen across a video start, then paste the sink state:
+   exactly 20 %, never louder, **and the renderer must open a real output stream**. The M6
+   silent-audio bug was exactly the old behaviour: the sink reached `0.20` and
+   `audio gate applied (400 ms ramp) enabled=true` was logged, while mpv kept its null AO and
+   actually produced no sound. Listen across a video start, then paste the sink volume *and* the
+   stream the renderer opened, in the same greeter session:
 
    ```
    systemctl --user restart qgreet
-   # listen once the video starts, then:
+   # listen once the video starts, then run both:
    wpctl get-volume @DEFAULT_AUDIO_SINK@
+   pw-dump | jq -r '.[] | select(.info.props["media.class"]=="Stream/Output/Audio")
+     | "\(.info.state) app=\(.info.props["application.name"]) node=\(.info.props["node.name"])"'
    ```
 
-   Paste the `wpctl get-volume` output (expect `Volume: 0.20`). If it is louder than 20 % or
-   the audio does not start, also paste:
+   Expect `Volume: 0.20` and at least one `running ... app=mpv` line. If the volume is not
+   20 %, the audio is silent, or no `app=mpv` stream appears, also paste:
 
    ```
    journalctl --user -u qgreet -b --since '1 min ago' -o cat | \
-     grep -E 'audio enabled|audio gate|volume|wpctl'
+     grep -E 'audio gate applied|rejected the audio output driver|could not reload the audio output'
    ```
+
+   The fix makes the renderer log a `WARN ... mpv rejected the audio output driver` or
+   `mpv could not reload the audio output` line whenever the gate opens but mpv cannot open a
+   real device, so either WARN is the exact failure signature to report.
 
 5. **Zero resident memory after unlock** (`[U]`; the real qgreet unit). After an unlock,
    neither process may stay resident. Swipe up (or press Enter) to unlock, then check within a
@@ -813,8 +823,9 @@ top to bottom; each section has the exact copy-pasteable commands.
       live frame, no render-thread text raster.
 - [ ] M6 §3 **Heavy-clip startup window** — paste the `== C` block (renderer-owed <= two source
       intervals).
-- [ ] M6 §4 **Real audio at volume 20** — listen, then paste
-      `wpctl get-volume @DEFAULT_AUDIO_SINK@` (expect `Volume: 0.20`).
+- [ ] M6 §4 **Real audio at volume 20** — listen for sound across a video start, then paste
+      `wpctl get-volume @DEFAULT_AUDIO_SINK@` (expect `Volume: 0.20`) **and** the `pw-dump`
+      `Stream/Output/Audio` line (expect a `running app=mpv` node).
 - [ ] M6 §5 **Zero resident memory after unlock** — `pgrep -a qgreet` and
       `pgrep -a qgreet-render` print nothing after an unlock.
 - [ ] M6 §6 **Section 7 targets on the real login** — paste the `scripts/perf.sh --attach 60`

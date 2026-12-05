@@ -66,6 +66,12 @@ const PRIME_RETRY: Duration = Duration::from_millis(250);
 /// Keep an outgoing texture published this long after the crossfade ends, so a
 /// frame the UI already read is never deleted underneath it.
 const RETIRE_GRACE: Duration = Duration::from_millis(80);
+/// The audio output driver list used when the gate opens: the empty string is
+/// mpv's default priority list (pipewire -> pulse -> alsa -> ...), exactly like
+/// a plain `mpv`. It must **not** be the literal `"auto"`: mpv has no driver of
+/// that name, and switching the `ao` property to it fails with "audio output
+/// initialization failed" (the M6 silent-audio bug).
+const AUDIBLE_AO: &str = "";
 
 #[derive(Debug)]
 pub(super) enum Command {
@@ -1833,12 +1839,14 @@ impl Worker {
 
     fn set_audio_enabled(&mut self, enabled: bool, now: Instant) {
         if enabled && self.audio_allowed && !self.dry_volume {
-            self.set_ao("auto");
+            self.set_ao(AUDIBLE_AO);
             for slot in self.slots.iter_mut().flatten() {
                 ignore_result(slot.mpv.set_property("audio", "auto".to_owned()));
                 set_mute(slot, false);
                 if let Err(error) = slot.mpv.command("ao-reload", &[]) {
-                    tracing::debug!(%error, "mpv could not reload the audio output");
+                    // A rejected reload means silence: the gate is "open" but
+                    // no audio leaves mpv. Never swallow it.
+                    tracing::warn!(%error, "mpv could not reload the audio output");
                 }
             }
         }
@@ -1902,7 +1910,11 @@ impl Worker {
         }
         self.ao_driver = Some(driver);
         for slot in self.slots.iter_mut().flatten() {
-            ignore_result(slot.mpv.set_property("ao", driver.to_owned()));
+            if let Err(error) = slot.mpv.set_property("ao", driver.to_owned()) {
+                // Ignoring this was how the silent-audio bug hid: the gate log
+                // said "applied" while mpv had no audio output at all.
+                tracing::warn!(%error, driver, "mpv rejected the audio output driver");
+            }
         }
     }
 
@@ -2244,11 +2256,24 @@ fn create_mpv(hwdec: &str, mpv_cache: Option<PathBuf>) -> Result<Mpv, VideoError
         // waiting for a display time.
         init.set_option("video-timing-offset", 0.0)?;
         init.set_option("audio-display", false)?;
-        // Audio is not opened until the supervisor's gate opens.
+        // The audio *track* stays enabled at load. `audio=no` here is not
+        // reversible: setting `audio`/`aid` back to `auto` at runtime reports
+        // `aid=auto` but never selects the track, so no AO is ever created and
+        // the greeter is silent (the M6 silent-audio bug). Silence before the
+        // gate comes from the null AO, mute and volume 0 instead, so the track
+        // is already selected when the gate opens.
         init.set_option("ao", "null")?;
-        init.set_option("audio", "no")?;
         init.set_option("mute", true)?;
         init.set_option("volume", 0i64)?;
+        // Test/diagnostic hook: route the gate's audio to a specific device
+        // (`--audio-device` syntax, e.g. `pipewire/null-sink`). Unset means
+        // mpv's default. `tests/audio-check.sh` uses it to capture the real
+        // output into a temporary null sink.
+        if let Ok(device) = std::env::var("QGREET_AUDIO_DEVICE")
+            && !device.is_empty()
+        {
+            init.set_option("audio-device", device)?;
+        }
         // Video pacing: the UI's frame callback is the only present clock, so
         // resample the picture to the display. Everything else is left at mpv's
         // defaults (scale/cscale/dscale, dithering, debanding, HDR analysis,

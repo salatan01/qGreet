@@ -80,6 +80,13 @@ scale-check: fixtures
 volume-check:
     cargo build -q -p qgreetd -p qgreet-fake-render
     tests/volume-check.sh
+# audio gate: the renderer must produce real, non-silent output. Runs the
+# supervisor with audio on into a temporary PipeWire null sink, records it, and
+# asserts a running stream, RMS above silence, and no gap over 150 ms across
+# repeats/crossfades. Skips when no PipeWire session is reachable.
+audio-check: fixtures
+    cargo build -q -p qgreetd -p qgreet-render
+    tests/audio-check.sh
 # failure matrix rows that need a real compositor: no layer-shell -> exit 10 and
 # supervisor exit 0, compositor goes away -> exit 0, no input device -> exit 0
 # (headless compositors, software GL)

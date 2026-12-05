@@ -2,8 +2,9 @@
 //!
 //! The renderer starts muted. `Audio { enabled: true }` from the supervisor
 //! unmutes and ramps the volume up over 400 ms; `false` ramps down and mutes
-//! again when the ramp ends. With `audio: false` mpv uses the null audio output,
-//! so the whole gate still runs without making a sound.
+//! again when the ramp ends. With `audio: false` the player keeps the null audio
+//! output, so the whole gate still runs without making a sound (the audio track
+//! stays *selected*; see `video::worker::create_mpv`).
 
 use std::time::{Duration, Instant};
 
