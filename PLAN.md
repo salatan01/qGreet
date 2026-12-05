@@ -244,16 +244,35 @@ Acceptance:
 
 Deliverable: the failure matrix as tests, soak and perf measurements.
 Acceptance:
-- [ ] [S] every row of the failure matrix in section 8 has an automated test or a scripted
+- [x] [S] every row of the failure matrix in section 8 has an automated test or a scripted
       manual check recorded in `docs/FAILURES.md`
+      (evidence: `docs/FAILURES.md` maps all 19 rows to a `cargo nextest` test, a
+      `tests/failure-matrix.sh` check, or an `[U]` step; new tests
+      `an_aborting_renderer_is_restarted`, `sigint_sends_quit_and_exits_zero`,
+      `unwritable_history_warns_once_and_still_fails_open`,
+      `mpv_init_failure_keeps_the_gradient_and_still_unlocks`,
+      `fail_open_exits_are_clean_and_only_unsupportable_ones_skip_retry`; `just failure-matrix`
+      PASS with real weston/sway: no layer-shell -> renderer 10/supervisor 0, compositor gone ->
+      renderer 0, no input -> renderer 0)
 - [ ] [S] 60-minute soak under headless compositor with 3 s clips and `playback: 1`: RSS
       stable (growth < 5 %), no fd or thread growth, zero warnings after the first minute
-- [ ] [S] `cargo audit` / `cargo deny` clean
-- [ ] [S] startup trace (`RUST_LOG=trace` timestamps) shows renderer spawned <= 30 ms after
+- [x] [S] `cargo audit` / `cargo deny` clean
+      (evidence: `cargo deny check` -> advisories ok, bans ok, licenses ok, sources ok;
+      `cargo audit` exits 0 with one allowed unmaintained warning, `ttf-parser` via `fontdb`,
+      no advisory; chrono -> jiff and a scoped `libmpv2` LGPL-2.1 exception, `pin-project-lite`
+      0.2.18 -> 0.2.19; commit `7c3639a`)
+- [x] [S] startup trace (`RUST_LOG=trace` timestamps) shows renderer spawned <= 30 ms after
       supervisor start
+      (evidence: five release supervised runs logged `renderer spawned ... elapsed_ms=` 3, 3, 3,
+      4, 4 ms from the supervisor's `CLOCK_MONOTONIC` origin; `tests/startup-budget.sh` now
+      enforces it every run and `--selftest` proves it fails a 99 ms spawn)
 - [ ] [U] the perceived-start target (poster on screen <= 150 ms) measured too; section 7 targets measured on the owner's hardware with `scripts/perf.sh`
       (write it: samples CPU/RSS via `pidstat`/`/proc`, frame timing from mpv stats) and
       recorded in `docs/PERF.md`
+      (script written: `scripts/perf.sh` samples CPU/RSS from `/proc` and frame pacing from the
+      renderer's `frame stats` mpv counters, with an `--attach` mode for the running unit; one
+      headless-GPU smoke recorded in `docs/PERF.md`. The owner's real-session run is the
+      authority and stays `[U]`.)
 
 ## M7 - Packaging and real boot
 

@@ -34,6 +34,18 @@ Every row of the failure matrix in `docs/ARCHITECTURE.md` section 8 is covered b
 | 18 | no input device (no pointer/keyboard/touch) for 5 s | renderer exits 0 (fail open) | `tests/failure-matrix.sh` (real sway with `WLR_LIBINPUT_NO_DEVICES=1`: exit 0); `qgreet_render::wl::tests::a_capability_counts_only_when_its_handler_exists`, `fail_open_exits_are_clean_and_only_unsupportable_ones_skip_retry` (NoInput -> clean) |
 | 19 | exclusive keyboard grab not honoured | cannot be detected; M7 hardware test | `[U]` `docs/VERIFY-ON-HARDWARE.md` (overlay keyboard grab; escape is Ctrl+Alt+F2) |
 
+## Zero resident memory after unlock
+
+Not a failure row, but the same requirement: an unlock must leave no greeter
+process behind.
+
+- `qgreetd::supervise::unlock_takes_the_whole_process_group_with_it` spawns the
+  fake renderer with a child process, unlocks, and asserts the supervisor exits 0
+  and **every** pid in the renderer's process group is gone within 1 s.
+- `qgreetd::supervise::unlocked_exits_zero_and_leaves_pending` asserts the exit 0
+  and the pending write.
+- The real unit (`[U]`): `docs/VERIFY-ON-HARDWARE.md` section M6 step 5.
+
 ## Scripted manual checks (`[U]`)
 
 These rows need the owner's machine or a real session. Each is also in

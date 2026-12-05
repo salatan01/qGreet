@@ -109,7 +109,7 @@
 - [x] Set live-video regression bound to the achieved best +50 ms; if best remains >300 ms, report target miss and bound regression without claiming target met. (`tests/startup-budget.sh` cap is 400 ms = reliable best-of-20 (344 ms) + 50 ms rounded up; documented as a deviation in `docs/DECISIONS.md` because the headless rig's 278-736 ms swing is finer than a 50 ms band. The <=300 ms target is reported as a miss on this rig.)
 - [x] Record per-stage before/after table, raw run counts/range, exact test commands, gap result, and unresolved `[U]` work in `docs/PERF.md` and `docs/VERIFY-ON-HARDWARE.md`.
 - [x] Run full M6-required checks completed so far: `just check`, `just volume-check`, `just startup-freeze`, `just playback-check`, `just playback-quality`, `just scale-check`; keep `just deny` and remaining M6 gates in scope. (`just check` 122 passed; `volume-check` PASS; `startup-freeze` PASS; `playback-check` OK; `playback-quality` PASS; `scale-check` PASS.)
-- [ ] Commit `perf: bound startup and heavy-clip present gaps`.
+- [x] Commit `perf: bound startup and heavy-clip present gaps`. (commit `81d466e`)
 
 ### Task 5: M6 completion checkpoint (before M7)
 

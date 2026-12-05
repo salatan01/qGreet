@@ -121,6 +121,24 @@ first_frame_pixels() { # pam
   return "$bad"
 }
 
+# Print the renderer's spawn latency in ms from the supervisor's monotonic
+# origin; non-zero if it is missing or over 30 ms. Enforces the M6 box
+# "renderer spawned <= 30 ms after supervisor start".
+spawn_latency() { # log
+  local log=$1 ms
+  ms="$(grep -m1 'renderer spawned' "$log" | grep -oE 'elapsed_ms=[0-9]+' | cut -d= -f2)"
+  if [ -z "$ms" ]; then
+    echo "no 'renderer spawned' line; cannot check the spawn latency"
+    return 1
+  fi
+  if [ "$ms" -gt 30 ]; then
+    echo "renderer spawned ${ms} ms after supervisor start (cap 30 ms)"
+    return 1
+  fi
+  echo "renderer spawned ${ms} ms after supervisor start"
+  return 0
+}
+
 # Print complaints about the deferred slot 1 (design: created only after the
 # first live frame has held ~750 ms); non-zero if any.
 slot1_deferral() { # log
@@ -164,6 +182,14 @@ checks() { # log pam
   if [ "$rc" -ne 0 ]; then
     echo "$out" | sed 's/^/VIOLATION: /'
     bad=1
+  fi
+  rc=0
+  out="$(spawn_latency "$log")" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "$out" | sed 's/^/VIOLATION: /'
+    bad=1
+  else
+    echo "  $out"
   fi
   return "$bad"
 }
@@ -219,6 +245,7 @@ selftest() {
   d="$(mktemp -d)"
   local good="$d/good.log"
   cat >"$good" <<'EOF'
+ INFO qgreetd::supervise: renderer spawned pid=1 renderer=x elapsed_ms=3
  INFO qgreet_render::wl: frame trace elapsed_ms=400 serial=0 hidden=true poster=false poster_alpha=0.000 video=false video_next=false video_mix=0.000 video_alpha=0.000 dip_alpha=0.000 title_dip_alpha=0.000 video_frame=0 video_time_ms=-1 video_next_time_ms=-1
  INFO qgreet_render::wl: first frame presented first_frame_ms=120 t_ms=400
  INFO qgreet_render::wl: first live video presented first_video_ms=280 t_ms=560
@@ -276,6 +303,10 @@ EOF
 
   sed 's/slot 1 ready" t_ms=1400/slot 1 ready" t_ms=600/' "$good" >"$d/slot1.log"
   expect_bad "slot 1 not deferred" "$d/slot1.log" "$d/good.pam" check 400 "was not deferred"
+
+  sed 's/elapsed_ms=3/elapsed_ms=99/' "$good" >"$d/slow-spawn.log"
+  expect_bad "renderer spawned late" "$d/slow-spawn.log" "$d/good.pam" check 400 \
+    "after supervisor start (cap 30 ms)"
 
   # With no cap configured the video latency is reported, not failed.
   expect_ok "live video report-only" "$good" "$d/good.pam" check ""

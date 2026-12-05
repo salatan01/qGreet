@@ -767,3 +767,36 @@ the headless rig is not representative.
    Expect no output (both exited with code 0). If either survives, paste its
    `systemctl --user status qgreet` output and the last journal lines.
 
+
+## Pending [U] at the M6 checkpoint
+
+Everything the agent cannot run on the dev box, cross-referenced to its section above. Work
+top to bottom; each section has the exact copy-pasteable commands.
+
+- [ ] M6 §1 **Hardware startup trace** — `first_frame_ms` (target <= 150), `first_video_ms`
+      (target <= 300), the shared `t_ms`, the clean first frame, and `slot 1 ready` >= 700 ms
+      after `first live video presented`.
+- [ ] M6 §2 **Startup text-upload hitch** — `card text prewarmed (off-thread)` after the first
+      live frame, no render-thread text raster.
+- [ ] M6 §3 **Heavy-clip startup window** — paste the `== C` block (renderer-owed <= two source
+      intervals).
+- [ ] M6 §4 **Real audio at volume 20** — listen, then paste
+      `wpctl get-volume @DEFAULT_AUDIO_SINK@` (expect `Volume: 0.20`).
+- [ ] M6 §5 **Zero resident memory after unlock** — `pgrep -a qgreet` and
+      `pgrep -a qgreet-render` print nothing after an unlock.
+- [ ] Per-stage GPU §1 **Zero-copy interop** — no `Failed to create texture`, real `hwdec`.
+- [ ] Per-stage GPU §2 **UI off vs UI on** — the card does not change the video's look.
+- [ ] Per-stage GPU §3 **Sharpness/smoothness next to plain `mpv`**.
+- [ ] Per-stage GPU §4 **Real output scale** — scale 1.0 mid-run on the real panel, plus an
+      external monitor if attached.
+- [ ] Playback quality §2 **Real-GPU sharpness and pacing**; §3 **60 s clip, three repeats**.
+- [ ] Video latency §2 **Hardware startup frame**, §3 **Seamless switch**, §4 **Poster default**,
+      §5 **Seamless repeat** (the seam the owner watches).
+- [ ] Video title §2 **Owner look at the real panel**; M5 §1 **Look** (the "smooth and elegant"
+      gate), §2 **Motion**, §3 **Real output size**.
+- [ ] Opaque window §2 **`dev-overlay` smoke**, §3 **`dev-real` look**.
+- [ ] UI pass **Clock updates and video dip**; **1.25 sharpness**.
+- [ ] M4 §1 **Hardware decode active**, §2 **first frame after `Play`**, §3 **steady-state CPU**,
+      §4 **zero-copy**; **real audio output**.
+- [ ] **VAAPI driver discovery** (tick once the owner rebuilds).
+- [ ] **Real-session overlay smoke test** (owner only).

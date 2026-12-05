@@ -86,6 +86,18 @@ volume-check:
 failure-matrix:
     cargo build -q -p qgreetd -p qgreet-render
     tests/failure-matrix.sh
+# 60-minute soak: windowed headless run with 3 s clips, playback 1; RSS growth
+# < 5 %, no fd/thread growth and no WARN/ERROR after the first minute.
+# `just soak 5` runs a 5-minute smoke.
+soak *args: fixtures
+    cargo build -q --release -p qgreetd -p qgreet-render
+    tests/soak.sh {{args}}
+# sample the section 7 performance targets of a running unit (CPU/RSS from /proc,
+# frame pacing from mpv's counters). On the owner's real session:
+#   scripts/perf.sh --attach 60
+perf secs="60":
+    cargo build -q --release -p qgreetd -p qgreet-render
+    scripts/perf.sh {{secs}}
 # run the whole thing (supervisor + renderer) windowed on the CURRENT desktop, volume untouched
 dev: fixtures
     cargo run -q -p qgreetd -- --windowed

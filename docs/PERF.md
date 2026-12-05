@@ -194,3 +194,45 @@ bound).
 | `just volume-check` | PASS (exact volume, never louder, mute rule holds) |
 | `just startup-budget` | first-swap `<= 150 ms` MISS (best 204 ms this run); first live `<= 400 ms` cap met |
 
+## M6 - hardening (spawn latency, soak, `scripts/perf.sh`)
+
+### Supervisor spawn latency (M6 box: renderer spawned <= 30 ms)
+
+`qgreetd` logs `renderer spawned ... elapsed_ms=N` against its own `CLOCK_MONOTONIC`
+origin. Five release supervised runs on the headless-GPU rig:
+
+| run | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|
+| `elapsed_ms` | 3 | 3 | 3 | 4 | 4 |
+
+All well inside 30 ms. `tests/startup-budget.sh` now checks this on every run
+(and its `--selftest` proves it fails a 99 ms spawn).
+
+### `scripts/perf.sh` (section 7 targets)
+
+`scripts/perf.sh [SECONDS]` samples CPU and RSS of both processes from `/proc`
+once a second and derives frame pacing from the renderer's `frame stats` lines
+(mpv's own drop/delayed/mistimed counters and decoded fps). `scripts/perf.sh
+--attach SECONDS` does the same against a running unit — that is the mode to use
+on the owner's real login (section 7 targets are only meaningful with real
+hardware decode and the real compositor).
+
+One release sample on the headless-GPU rig (fixtures include 1080p clips). The
+rig is a *shared* GPU inside a nested compositor, so the numbers swing run to run
+(an 8 s sample and a 6 s sample):
+
+| metric | value | section 7 target |
+|---|---|---|
+| first frame | 354 / 434 ms | <= 150 ms (headless configure round-trip dominates) |
+| first live video | 642 / 839 ms | <= 300 ms |
+| CPU mean/peak (%-of-one-core) | qgreetd 4.2/8.0, 2.8/3.0; renderer 88.7/132.0, 103.8/185.0 | <= 5 % steady (renderer shares the GPU here) |
+| RSS mean/peak | qgreetd ~4.2 MB; renderer 175.5/180.8 and 198.0/205.6 MB | both <= 200 MB (peak 185-210 MB) |
+| frames | 249 (0.80 %) and 244 (1.64 %) missed 1.5x | < 1 % dropped/late |
+| mpv | drop 5-12, delayed 0, mistimed 0, decoded fps 30-60 | — |
+
+These headless-GPU numbers are informational: the renderer competes with the
+owner's desktop on the same GPU, so CPU, first-frame and dropped-frame numbers
+are not the section 7 authority. The owner runs `scripts/perf.sh --attach 60` on
+the real login to record the real targets in this table.
+
+
