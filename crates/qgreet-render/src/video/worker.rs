@@ -87,6 +87,10 @@ pub(super) enum Command {
     AudioAllowed(bool),
     AudioEnabledAt(bool, Instant),
     DitherOff,
+    /// Create and warm the idle second player. Sent by the UI only after the
+    /// first live frame has held for `WARM_SLOT1_DELAY`; until then slot 1 does
+    /// not exist and a preload request is queued.
+    WarmSlot1,
     Quit,
 }
 
@@ -320,8 +324,10 @@ impl Worker {
             return Ok(());
         }
         // Start the primed first video before the second (idle) player costs
-        // any startup time. Commands that arrive this early are handled in
-        // order; a `play` that needs a preload gets it once slot 1 exists.
+        // any startup time. Slot 1 is created only on `WarmSlot1`, after the
+        // first live frame has held (see `WarmSlot1`); a preload requested
+        // before then is queued and drained by `warm_slot1`. Commands that
+        // arrive this early are still handled in order.
         loop {
             match rx.try_recv() {
                 Ok(Command::Quit) => return Ok(()),
@@ -331,12 +337,6 @@ impl Worker {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
-        }
-        self.create_slot(1)?;
-        if self.incoming.is_none()
-            && let Some(next) = self.queued_next.clone()
-        {
-            self.preload(&next);
         }
         self.last_watchdog = Instant::now();
         loop {
@@ -411,6 +411,21 @@ impl Worker {
     fn phase(&mut self, name: &'static str, started: Instant) {
         self.trace
             .push((name, started.elapsed().as_secs_f64() * 1000.0));
+    }
+
+    /// Create the idle second player on request and drain any preload that was
+    /// queued while it did not exist. Idempotent.
+    fn warm_slot1(&mut self) {
+        if self.slots.get(1).and_then(Option::as_ref).is_none()
+            && let Err(error) = self.create_slot(1)
+        {
+            tracing::warn!(%error, "cannot create the deferred second mpv slot");
+        }
+        if self.incoming.is_none()
+            && let Some(next) = self.queued_next.clone()
+        {
+            self.preload(&next);
+        }
     }
 
     fn create_slot(&mut self, index: usize) -> Result<bool, GlError> {
@@ -682,6 +697,10 @@ impl Worker {
                     ignore_result(slot.mpv.set_property("dither-depth", "no".to_owned()));
                     ignore_result(slot.mpv.set_property("temporal-dither", false));
                 }
+                false
+            }
+            Command::WarmSlot1 => {
+                self.warm_slot1();
                 false
             }
             Command::Quit => true,

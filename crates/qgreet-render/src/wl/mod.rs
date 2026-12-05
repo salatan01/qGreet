@@ -78,6 +78,17 @@ const TICK: Duration = Duration::from_millis(16);
 /// and re-arm: a compositor may stop callbacks for an occluded surface, and
 /// the card must not freeze when it becomes visible again.
 const CALLBACK_STALL: Duration = Duration::from_millis(200);
+/// How long the first live video must hold before slot 1 is created and warmed.
+/// Creating the second mpv player during the first video's startup steals CPU
+/// and GPU from its first frame; the design allows 0.5–1 s, so 750 ms.
+const WARM_SLOT1_DELAY: Duration = Duration::from_millis(750);
+/// When to start the off-thread card-text prewarm at the latest. The prewarm
+/// waits for the first live video frame so its CPU burst cannot compete with
+/// mpv's startup (measured to push a startup frame past the two-interval
+/// bound); a missing or slow video still starts it by this time so the entrance
+/// deadline never finds the card un-prewarmed. The first live frame normally
+/// arrives well before this.
+const PREWARM_START_DELAY: Duration = Duration::from_millis(1000);
 
 /// Why the renderer leaves its event loop. Only `NoLayerShell`, `NoEgl` and
 /// `ProtocolMismatch` are `EXIT_NO_RETRY`; everything else is a clean exit
@@ -373,6 +384,14 @@ pub(crate) struct State {
     start: Instant,
     first_frame_sent: bool,
     first_video_frame_sent: bool,
+    /// When the first live video frame was presented; the deferred slot-1
+    /// warm-up starts `WARM_SLOT1_DELAY` after this.
+    first_video_at: Option<Instant>,
+    /// The deferred slot-1 warm-up request has been sent to the worker.
+    warm_slot1_sent: bool,
+    /// The supervisor's first `play`, held until the first swap is committed so
+    /// decode does not compete with the compositor configure round-trip.
+    pending_play: Option<(u64, String, u32, Option<String>)>,
     /// The protocol version we announced in `hello`; the supervisor's only
     /// mismatch signal is a plain `quit`, so this is how we recognise one.
     hello_protocol: u32,
@@ -413,6 +432,13 @@ pub(crate) struct State {
     started_once: bool,
     /// The frosted-glass card: text cache and the config-driven strings.
     card: crate::ui::card::Card,
+    /// Shapes the card's startup runs off the render thread (`ui::prewarm`).
+    /// `None` if the thread could not start: the startup prewarm then falls back
+    /// to the synchronous `prewarm_card` path, still after the first swap.
+    prewarm: Option<crate::ui::prewarm::TextPrewarm>,
+    /// The physical size and scale the off-thread prewarm was requested for, so
+    /// a scale change re-requests and the completion check knows the target.
+    prewarm_target: Option<((u32, u32), f32)>,
     /// Entry / drag / spring / unlock timing (`ui/animation.rs`).
     animation: crate::ui::animation::Animate,
     /// `wp_viewporter` when advertised: lets a fractional-scale buffer be
@@ -655,6 +681,9 @@ impl Client {
             start,
             first_frame_sent: false,
             first_video_frame_sent: false,
+            first_video_at: None,
+            warm_slot1_sent: false,
+            pending_play: None,
             hello_protocol: qgreet_proto::PROTOCOL_VERSION,
             any_input: false,
             input_deadline: start + NO_INPUT_GRACE,
@@ -674,6 +703,8 @@ impl Client {
             reconcile: false,
             started_once: false,
             card: crate::ui::card::Card::new(),
+            prewarm: crate::ui::prewarm::TextPrewarm::new(),
+            prewarm_target: None,
             animation: crate::ui::animation::Animate::new(),
             unlock_threshold: 0.2,
             touches: Vec::new(),
@@ -762,11 +793,9 @@ impl Client {
         }
         startup::mark("surfaces created");
         // The pane now exists and holds the output's integer scale and size.
-        // Warm the configured text before the mapping roundtrip delivers its
-        // first configure, which draws immediately. A later config or preferred
-        // fractional scale event refreshes the cache.
-        self.state.prewarm_card();
-        startup::mark("text prewarm done");
+        // Text is prewarmed later, at the active physical scale, once the first
+        // commit is on screen (see `draw_pane`): rasterising glyphs here would
+        // delay the first compositor swap for no visible benefit.
 
         if let Err(error) = self.event_queue.roundtrip(&mut self.state) {
             tracing::warn!(%error, "Wayland roundtrip failed while mapping surfaces");
@@ -838,6 +867,25 @@ impl Client {
                 Ok(calloop::PostAction::Continue)
             }) {
                 tracing::warn!(%error, "cannot watch the mpv eventfd");
+            }
+        }
+
+        // The off-thread text shaper pings this when a startup prewarm finishes.
+        if let Some(source_fd) = state
+            .prewarm
+            .as_ref()
+            .and_then(|prewarm| prewarm.wakeup().source_fd().ok())
+        {
+            let source = calloop::generic::Generic::new(
+                source_fd,
+                calloop::Interest::READ,
+                calloop::Mode::Level,
+            );
+            if let Err(error) = handle.insert_source(source, |_, _, state: &mut State| {
+                state.on_prewarm_ready();
+                Ok(calloop::PostAction::Continue)
+            }) {
+                tracing::warn!(%error, "cannot watch the prewarm eventfd");
             }
         }
 
@@ -1034,6 +1082,13 @@ impl State {
                     self.monitors = ui.monitors.clone();
                     self.unlock_threshold = ui.unlock_threshold;
                     self.card.set_config(&ui);
+                    // The config can change the greeting's name or formats, so
+                    // the runs collected and uploaded before it are stale: drop
+                    // the prepared size and the target so the next
+                    // `prewarm_card` re-collects (a newer request supersedes any
+                    // still in flight).
+                    self.prewarm_target = None;
+                    self.card_prewarmed = None;
                     if ui.show_title && self.title_swap.is_none() {
                         if let Some(path) = self.video.as_ref().and_then(Video::title_source) {
                             self.card.request_title(Some(&path));
@@ -1058,7 +1113,17 @@ impl State {
                     loops,
                     next,
                 } => {
-                    self.play_video(serial, &path, loops, next, Instant::now());
+                    if self.first_frame_sent {
+                        self.play_video(serial, &path, loops, next, Instant::now());
+                    } else {
+                        // Hold the very first play until the first swap is on
+                        // screen (`mark_first_frame`): decoding competes for the
+                        // CPU/GPU with the compositor configure round-trip and
+                        // measurably delays the first frame. The entrance waits
+                        // for the video anyway, so this only reorders startup.
+                        startup::mark("first play held for first swap");
+                        self.pending_play = Some((serial, path, loops, next));
+                    }
                 }
                 SupervisorMsg::Audio { enabled } => {
                     tracing::debug!(enabled, "audio gate received");
@@ -1222,6 +1287,71 @@ impl State {
         }
     }
 
+    /// The off-thread text shaper finished: inject its rasters into the card
+    /// cache. The next `scene` build then only uploads them, so no presented
+    /// frame pays the shaping cost. Called from the calloop source and from
+    /// `tick`, so a missed notification cannot stall the entrance.
+    fn on_prewarm_ready(&mut self) {
+        let Some(prewarm) = self.prewarm.as_mut() else {
+            return;
+        };
+        prewarm.wakeup().drain();
+        let Some(shaped) = prewarm.take() else {
+            return;
+        };
+        let shaped_len = shaped.len();
+        self.card.accept_shaped(shaped);
+        let target = self.prewarm_target;
+        // Upload now, on the render thread, so the entrance frame draws with
+        // textures ready (uploads are cheap; shaping was the cost).
+        if let (Some((physical, scale)), Some(gl)) = (target, self.gl.as_mut()) {
+            self.card
+                .prepare(gl, physical, scale, chrono::Local::now(), 0.0);
+        }
+        if let Some((physical, _)) = target {
+            self.card_prewarmed = Some(physical);
+        }
+        startup::mark("card text prewarmed (off-thread)");
+        tracing::info!(
+            runs = shaped_len,
+            "card text prewarmed off the render thread"
+        );
+    }
+
+    /// Ask for the card's runs at `physical`/`scale`. With the worker available
+    /// the shaping happens off the render thread; without it, synchronously
+    /// (fail-open: a hitch, never a broken greeter). A changed scale or config
+    /// supersedes an in-flight request.
+    fn request_prewarm(&mut self, physical: (u32, u32), scale: f32) {
+        if self.card_prewarmed == Some(physical) {
+            return;
+        }
+        // Wait for the first live video frame (or a bounded delay) before
+        // shaping: starting it at the first swap runs the ~55 ms first-shape
+        // burst on top of mpv's startup and can push a startup frame over two
+        // intervals. Both callers re-invoke this every frame, so the prewarm
+        // starts as soon as the condition holds.
+        if !self.first_video_frame_sent && self.start.elapsed() < PREWARM_START_DELAY {
+            return;
+        }
+        if let Some(prewarm) = self.prewarm.as_mut() {
+            if self.prewarm_target == Some((physical, scale)) {
+                return;
+            }
+            let runs = self
+                .card
+                .collect_runs(physical, scale, chrono::Local::now(), 0.0);
+            tracing::info!(runs = runs.len(), "asking the text shaper to prewarm");
+            prewarm.request(runs);
+            self.prewarm_target = Some((physical, scale));
+        } else if let Some(gl) = self.gl.as_mut() {
+            self.card
+                .prepare(gl, physical, scale, chrono::Local::now(), 0.0);
+            self.card_prewarmed = Some(physical);
+            startup::mark("card text prewarmed (synchronous)");
+        }
+    }
+
     /// One main-loop tick: timers, mpv events/frames, animations, redraws.
     fn tick(&mut self) {
         let now = Instant::now();
@@ -1238,10 +1368,19 @@ impl State {
             return;
         }
 
+        // Pick up a finished off-thread prewarm even if its eventfd edge was
+        // missed; `take` is idempotent once injected.
+        self.on_prewarm_ready();
+
         // The card waits for the first video frame, but never longer than the
-        // deadline: a broken video must not hide the way to unlock.
+        // deadline: a broken video must not hide the way to unlock. The
+        // video-triggered entrance additionally waits for the card's text to be
+        // prewarmed (`card_prewarmed`), so the first visible frame never shapes
+        // every glyph run at once; the deadline still fires regardless, so a
+        // stuck shaper can never hide the way to unlock.
         let animation_now = self.animation_now();
-        if self.video.as_ref().and_then(Video::texture).is_some()
+        let video_ready = self.video.as_ref().and_then(Video::texture).is_some();
+        if (video_ready && self.card_prewarm_done())
             || elapsed >= crate::ui::theme::ENTRANCE_DEADLINE_SECONDS
         {
             self.animation.begin_entrance(animation_now);
@@ -1300,6 +1439,19 @@ impl State {
         }
         if self.poster_started.is_some() || self.dip.is_some() || self.title_dip.is_some() {
             redraw = true;
+        }
+        // Slot 1 (the idle second player) is created only after the first live
+        // frame has been presented and held for `WARM_SLOT1_DELAY`, so its mpv
+        // init never competes with slot 0's first decode. An unlock or a switch
+        // tears the greeter down or re-plays, so the first-frame time is a safe
+        // "held" approximation.
+        if slot1_due(self.first_video_at, self.warm_slot1_sent, now)
+            && let Some(video) = self.video.as_ref()
+        {
+            video.warm_slot1();
+            self.warm_slot1_sent = true;
+            startup::mark("slot 1 warm requested");
+            tracing::info!("requesting the deferred slot 1 warm-up");
         }
         if card_visible {
             reasons |= Reasons::ANIMATION;
@@ -1669,25 +1821,58 @@ impl State {
         self.add_pane(qh, output);
     }
 
-    /// Upload the card's initial text using the first output's physical scale
-    /// before any frame callback starts the entrance animation.
+    /// Whether the card's text is already shaped and uploaded at the first
+    /// pane's active physical size. The deferral in `draw_pane` sets
+    /// `card_prewarmed` only when every run is cached, so this is the "prewarm
+    /// finished" signal the entrance waits for.
+    fn card_prewarm_done(&self) -> bool {
+        if self.dev_no_ui {
+            return true;
+        }
+        match self.panes.first() {
+            Some(pane) => {
+                let (physical, _) = pane.scale_mode().buffer(pane.size.0, pane.size.1);
+                self.card_prewarmed == Some(physical)
+            }
+            // No pane yet (surface not configured): nothing can be visible.
+            None => true,
+        }
+    }
+
+    /// Rasterise the card's text at the pane's current active physical scale.
+    /// Called after a configure, a scale change or a config reload. While the
+    /// card is still hidden (the startup path) the shaping is handed to the
+    /// off-thread worker; once it is visible a scale change resizes it before the
+    /// next frame, so that one stays synchronous.
     fn prewarm_card(&mut self) {
+        // Never before the first commit: rasterising text here would delay the
+        // first compositor swap. The path below runs once the first frame is on
+        // screen.
+        if !self.first_frame_sent {
+            return;
+        }
         let Some(pane) = self.panes.first() else {
             return;
         };
         let (physical, scale) = pane.scale_mode().buffer(pane.size.0, pane.size.1);
-        let Some(gl) = self.gl.as_mut() else {
+        if !self.animation.is_hidden(self.animation_now()) {
+            // Visible: the next frame draws the card at the new scale, so shape
+            // it now rather than let that frame stall.
+            let Some(gl) = self.gl.as_mut() else {
+                return;
+            };
+            self.card
+                .prepare(gl, physical, scale, chrono::Local::now(), 0.0);
+            self.card_prewarmed = Some(physical);
+            tracing::info!(
+                scale,
+                width = physical.0,
+                height = physical.1,
+                "card text prewarmed at the active scale"
+            );
             return;
-        };
-        self.card
-            .prepare(gl, physical, scale, chrono::Local::now(), 0.0);
-        self.card_prewarmed = Some(physical);
-        tracing::info!(
-            scale,
-            width = physical.0,
-            height = physical.1,
-            "card text prewarmed"
-        );
+        }
+        self.request_prewarm(physical, scale);
     }
 
     /// Create or resize the EGL surface for `surface`, draw one frame and
@@ -1770,18 +1955,15 @@ impl State {
             );
             self.card
                 .add_title(&mut scene, gl, physical, render_scale, opacity);
-        } else if !self.dev_no_ui && self.card_prewarmed != Some(physical) {
-            // The card is hidden (waiting for the first video frame). Upload its
-            // text at the size the compositor actually gave us, so the first
-            // visible entrance frame does not pay for every glyph run. Without
-            // this, a pane whose configure size differs from the startup
-            // fallback (the dev `--windowed` window is tiled by the compositor)
-            // rasterises all runs mid-entrance, a one-frame hitch.
-            if let Some(gl) = self.gl.as_mut() {
-                self.card
-                    .prepare(gl, physical, render_scale, chrono::Local::now(), 0.0);
-                self.card_prewarmed = Some(physical);
-            }
+        } else if !self.dev_no_ui && !first_commit && self.card_prewarmed != Some(physical) {
+            // The card is hidden (waiting for the first video frame). Shape its
+            // text at the size the compositor actually gave us, off the render
+            // thread (`ui::prewarm`), so the first visible entrance frame neither
+            // shapes every glyph run nor stalls a present. A pane whose configure
+            // size differs from the startup fallback (the dev `--windowed` window
+            // is tiled by the compositor) hits this too: the shape happens at the
+            // active physical scale only.
+            self.request_prewarm(physical, render_scale);
         }
         let scene = if hidden { None } else { Some(&scene) };
         if self.card.take_clock_rasterised() {
@@ -1883,6 +2065,7 @@ impl State {
                             && !self.first_video_frame_sent
                         {
                             self.first_video_frame_sent = true;
+                            self.first_video_at = Some(now);
                             tracing::info!(
                                 first_video_ms = self.start.elapsed().as_millis(),
                                 t_ms = startup::elapsed_ms(),
@@ -1966,6 +2149,11 @@ impl State {
         tracing::info!(first_frame_ms, t_ms, "first frame presented");
         if let Some(ipc) = self.ipc.as_mut() {
             ipc.send(&RendererMsg::FirstFrame);
+        }
+        // Now that the first swap is on screen, start the held first video so
+        // its decode does not contend with the configure round-trip.
+        if let Some((serial, path, loops, next)) = self.pending_play.take() {
+            self.play_video(serial, &path, loops, next, Instant::now());
         }
     }
 }
@@ -2055,6 +2243,16 @@ fn first_exit(slot: &mut Option<Exit>, exit: Exit) -> bool {
 /// appear and a stopped callback chain can be restarted.
 fn pane_is_ready(frame_ready: bool, callback_armed: bool, since_present: Duration) -> bool {
     frame_ready || !callback_armed || since_present >= CALLBACK_STALL
+}
+
+/// Whether the idle second player should be created now. The design (see the
+/// task plan) allows it only after the first live frame has *held* for
+/// `WARM_SLOT1_DELAY`, and only once: an earlier creation puts a second mpv
+/// init on top of slot 0's first decode, which is exactly the startup cost this
+/// work removes. No first live frame yet means no warm-up.
+fn slot1_due(first_video_at: Option<Instant>, already_sent: bool, now: Instant) -> bool {
+    !already_sent
+        && first_video_at.is_some_and(|at| now.saturating_duration_since(at) >= WARM_SLOT1_DELAY)
 }
 
 /// Indices of the advertised outputs the `monitors` config asks for, in
@@ -2652,8 +2850,8 @@ delegate_dispatch2!(State);
 #[cfg(test)]
 mod tests {
     use super::{
-        Exit, ScaleMode, batch_exit, capability_counts, first_exit, ipc_reader, pane_is_ready,
-        selected_indices,
+        Exit, ScaleMode, WARM_SLOT1_DELAY, batch_exit, capability_counts, first_exit, ipc_reader,
+        pane_is_ready, selected_indices, slot1_due,
     };
     use crate::ipc::Ipc;
     use qgreet_proto::{Monitors, PROTOCOL_VERSION, SupervisorMsg, exit};
@@ -2661,6 +2859,27 @@ mod tests {
     use std::io;
     use std::os::fd::IntoRawFd;
     use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn slot1_waits_for_the_first_live_frame_to_hold() {
+        let t0 = Instant::now();
+        // No live frame yet: slot 1 must not exist, or its mpv init would sit
+        // on top of slot 0's first decode.
+        assert!(!slot1_due(None, false, t0));
+        // A live frame just arrived: through the stable delay, still not due.
+        assert!(!slot1_due(Some(t0), false, t0 + Duration::from_millis(400)));
+        // One millisecond short of `WARM_SLOT1_DELAY`: still not due.
+        assert!(!slot1_due(
+            Some(t0),
+            false,
+            t0 + WARM_SLOT1_DELAY - Duration::from_millis(1)
+        ));
+        // Held for the whole delay: now its warm-up may start.
+        assert!(slot1_due(Some(t0), false, t0 + WARM_SLOT1_DELAY));
+        // Already warmed: never a second time.
+        assert!(!slot1_due(Some(t0), true, t0 + WARM_SLOT1_DELAY * 10));
+    }
 
     #[test]
     fn a_quit_that_ends_the_batch_wins_over_the_eof() {

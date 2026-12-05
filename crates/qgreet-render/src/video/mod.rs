@@ -85,13 +85,13 @@ pub(crate) struct Wakeup {
 }
 
 impl Wakeup {
-    fn new() -> Result<Self, rustix::io::Errno> {
+    pub(crate) fn new() -> Result<Self, rustix::io::Errno> {
         let fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
         Ok(Self { fd: Arc::new(fd) })
     }
 
     /// Called from the worker and mpv's callbacks: notification only.
-    pub(super) fn notify(&self) {
+    pub(crate) fn notify(&self) {
         // EAGAIN means a notification is already pending, which is fine.
         match rustix::io::write(&*self.fd, &1u64.to_ne_bytes()) {
             Ok(_) | Err(_) => {}
@@ -334,6 +334,14 @@ impl Video {
     /// Standalone dev/tests only: deterministic frames for pixel comparisons.
     pub(crate) fn disable_dither(&self) {
         send(&self.commands, Command::DitherOff);
+    }
+
+    /// Create and warm the idle second player, deferred until the first live
+    /// frame has held for `WARM_SLOT1_DELAY` (see `wl::State::tick`). Slot 1 is
+    /// only needed to preload the *next* video, which is never urgent at
+    /// startup, so its mpv init must not compete with slot 0's first frame.
+    pub(crate) fn warm_slot1(&self) {
+        send(&self.commands, Command::WarmSlot1);
     }
 
     /// The config gate. Audio is only ever opened when the supervisor both

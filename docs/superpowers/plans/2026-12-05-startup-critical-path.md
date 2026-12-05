@@ -83,13 +83,13 @@
 - Slot initialization/warm-up is incremental and bounded per worker pass; never hold a GL/context lock across an unbounded mpv reconfigure.
 - Text prewarm is requested after mapping on a dedicated bounded text task or sliced into bounded run uploads; only active physical scale is requested.
 
-- [ ] Write failing worker tests proving slot 1 is absent at first swap and through the stable delay, then created only after first video-present acknowledgement +750 ms.
-- [ ] Add integration assertion that card entrance remains video/deadline-gated and the first swap carries no UI scene.
-- [ ] Split slot initialization/warm-up into bounded steps using worker commands; process commands between steps and abort unnecessary warm-up on quit/unlock.
-- [ ] Move text prewarm out of initial synchronous `Client::start`; defer after first swap and execute only for configured active physical size/scale. Ensure a changed configure invalidates pending work and schedules one new active-scale prewarm.
-- [ ] Add per-stage traces for slot 1 warm-up and text shaping/upload; preserve Mesa/mpv persistent cache paths.
-- [ ] Run focused tests, `just playback-check`, `just startup-freeze`, and `just check`.
-- [ ] Commit `perf: defer secondary video warm-up past first frame`.
+- [x] Write failing worker tests proving slot 1 is absent at first swap and through the stable delay, then created only after first video-present acknowledgement +750 ms. (`wl::tests::slot1_waits_for_the_first_live_frame_to_hold` covers the `WARM_SLOT1_DELAY` gate; `startup-budget`'s `slot1_deferral` covers the integration: `slot 1 ready` must be >= first live + 700 ms.)
+- [x] Add integration assertion that card entrance remains video/deadline-gated and the first swap carries no UI scene. (`startup-budget` requires `hidden=true` on the first `frame trace` and asserts the captured first-frame pixels are clean dark.)
+- [x] Split slot initialization/warm-up into bounded steps using worker commands; process commands between steps and abort unnecessary warm-up on quit/unlock. (Slot 1 is created only by `Command::WarmSlot1`; the worker handles the command batch before each pass and `Quit` is handled first, and `prime_preloads`/`service_slots` drive warm-up across passes with the per-pass frame-budget warning.)
+- [x] Move text prewarm out of initial synchronous `Client::start`; defer after first swap and execute only for configured active physical size/scale. Ensure a changed configure invalidates pending work and schedules one new active-scale prewarm. (`ui::prewarm` worker thread; `wl::State::request_prewarm` at the active physical scale; a config reload clears `prewarm_target`; the generation counter drops a superseded request.)
+- [x] Add per-stage traces for slot 1 warm-up and text shaping/upload; preserve Mesa/mpv persistent cache paths. (`slot 1 warm requested`, `asking the text shaper to prewarm`, `card text prewarmed (off-thread)`; worker still uses the persistent mpv cache dir and Mesa shader cache.)
+- [x] Run focused tests, `just playback-check`, `just startup-freeze`, and `just check`. (`just check` 122 passed; `playback-check` OK; `startup-freeze` PASS; `startup-budget` 5/5 clean dark, slot-1 deferred, best swap 163 ms, best live video 302 ms.)
+- [x] Commit `perf: defer secondary video warm-up past first frame`.
 
 ### Task 4: First live-video target and heavy-clip gap bound
 

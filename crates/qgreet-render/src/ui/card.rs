@@ -31,13 +31,24 @@ enum Role {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct CacheKey {
+pub(crate) struct CacheKey {
     role: Role,
     size_tenths: u32,
     weight: u16,
     /// Distinguishes title runs by cleaned text and available width. Other
     /// roles keep zero: their text replacement is transactional in one slot.
     variant: u64,
+}
+
+/// One run the card needs: enough for the off-thread shaper to reproduce the
+/// exact `CacheKey` without the card. `size` is device pixels at the active
+/// physical scale, so the shaped raster matches what the visible scene expects.
+#[derive(Debug, Clone)]
+pub(crate) struct RunDesc {
+    pub(crate) key: CacheKey,
+    pub(crate) text: String,
+    pub(crate) size: f32,
+    pub(crate) weight: Weight,
 }
 
 impl CacheKey {
@@ -152,6 +163,26 @@ impl TextBackend for Gl {
     }
 }
 
+/// A backend for `collect_runs`: in collect mode every `run` returns early, so
+/// neither method is ever called. It exists only to satisfy `scene_with` while
+/// the real backend (a `Gl`, unavailable off the render thread) is absent.
+struct NullBackend;
+
+impl TextBackend for NullBackend {
+    fn upload_alpha(
+        &mut self,
+        _width: u32,
+        _height: u32,
+        _data: &[u8],
+    ) -> Result<glow::Texture, crate::gl::GlError> {
+        Err(crate::gl::GlError::Gl(
+            "collect backend never uploads".to_owned(),
+        ))
+    }
+
+    fn delete_texture(&mut self, _texture: glow::Texture) {}
+}
+
 /// The card's state: who it greets, how it formats time, and the run cache.
 pub(crate) struct Card {
     shaper: TextShaper,
@@ -176,6 +207,11 @@ pub(crate) struct Card {
     /// How many text textures were uploaded since startup (cumulative); the
     /// frame stats use it to prove a steady frame uploads nothing.
     uploads: u64,
+    /// Collect mode (startup prewarm): `scene_with` records the runs it would
+    /// shape into `needed` and shapes nothing. See `collect_runs`.
+    collect: bool,
+    /// The runs the collected scene needed, in first-seen order.
+    needed: Vec<RunDesc>,
 }
 
 impl std::fmt::Debug for Card {
@@ -209,6 +245,8 @@ impl Card {
             rasterisations: 0,
             clock_rasterised: false,
             uploads: 0,
+            collect: false,
+            needed: Vec::new(),
         }
     }
 
@@ -476,6 +514,60 @@ impl Card {
             now,
             bob_time,
         );
+    }
+
+    /// List the runs the card would shape for `size_px`/`scale`, without
+    /// shaping them. The render thread sends this to the off-thread shaper
+    /// (`ui::prewarm`), so the one-time shaping cost (measured ~55 ms for the
+    /// first run) and the per-run cost never stall a presented frame.
+    pub(crate) fn collect_runs(
+        &mut self,
+        size_px: (u32, u32),
+        scale: f32,
+        now: DateTime<Local>,
+        bob_time: f64,
+    ) -> Vec<RunDesc> {
+        self.collect = true;
+        self.needed.clear();
+        let mut backend = NullBackend;
+        let _prepared = self.scene_with(
+            &mut backend,
+            size_px,
+            scale,
+            crate::ui::animation::Visual::HIDDEN,
+            now,
+            bob_time,
+        );
+        self.collect = false;
+        std::mem::take(&mut self.needed)
+    }
+
+    /// Cache runs shaped off the render thread. Each raster is stored beside the
+    /// text it was shaped from, so the next `scene` build finds it (text matches)
+    /// and only uploads it — never shapes. A run that a live scene already
+    /// produced wins; this only fills gaps.
+    pub(crate) fn accept_shaped(
+        &mut self,
+        shaped: Vec<(CacheKey, String, crate::ui::text::Raster)>,
+    ) {
+        for (key, text, raster) in shaped {
+            match self.cache.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let run = entry.get_mut();
+                    if run.texture.is_none() && run.text == text && run.pending.is_none() {
+                        run.raster = raster;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(CachedRun {
+                        text,
+                        raster,
+                        texture: None,
+                        pending: None,
+                    });
+                }
+            }
+        }
     }
 
     /// Build the whole card for one output, in device pixels.
@@ -871,6 +963,19 @@ impl Card {
         if text.trim().is_empty() || !size.is_finite() || size <= 0.0 {
             return None;
         }
+        if self.collect {
+            // Startup prewarm collection: record the run the scene would need
+            // and shape nothing. `collect_runs` returns the list for the
+            // off-thread shaper (see `ui::prewarm`), so the render thread never
+            // pays the one-time shaping cost (measured ~55 ms for the first run).
+            self.needed.push(RunDesc {
+                key,
+                text: text.to_owned(),
+                size,
+                weight,
+            });
+            return None;
+        }
         if role == Role::Title {
             // A title key already identifies the exact cleaned text and width;
             // the cached run is the ellipsized presentation of it. Keep it in
@@ -1025,6 +1130,39 @@ mod tests {
             assert!(card.cache[&key].texture.is_some(), "{role:?} uploaded");
         }
         assert_eq!(card.rasterisations(), 6);
+    }
+
+    #[test]
+    fn an_off_thread_prewarm_fills_the_cache_without_render_thread_shaping() {
+        let mut card = Card::new();
+        let size = (1600, 900);
+        let scale = 1.0;
+
+        // Collection lists the runs and shapes nothing.
+        let runs = card.collect_runs(size, scale, moment(9, 5), 0.0);
+        assert_eq!(runs.len(), 6, "the card scene needs six runs");
+        assert_eq!(card.rasterisations(), 0, "collection never shapes");
+
+        // The worker owns a second shaper; shape every run off the render
+        // thread and inject the rasters.
+        let mut worker = TextShaper::new();
+        let shaped: Vec<_> = runs
+            .iter()
+            .filter_map(|run| {
+                worker
+                    .rasterize(&run.text, run.size, run.weight)
+                    .map(|raster| (run.key, run.text.clone(), raster))
+            })
+            .collect();
+        assert_eq!(shaped.len(), 6, "every collected run shaped off-thread");
+        card.accept_shaped(shaped);
+
+        // The next scene build finds every run (text matches) and only uploads:
+        // no shaping on the render thread.
+        let mut backend = FakeTextures::default();
+        card.prepare_with(&mut backend, size, scale, moment(9, 5), 0.0);
+        assert_eq!(backend.uploads, 6, "all six runs uploaded");
+        assert_eq!(card.rasterisations(), 0, "no render-thread shaping");
     }
 
     #[test]

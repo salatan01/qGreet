@@ -17,8 +17,8 @@
 # The clean first frame is proved from the real framebuffer, not a log label: the
 # renderer writes the first committed frame as an RGBA PAM
 # (`QGREET_CAPTURE_FIRST_FRAME`), and this script reads its pixels back. The first
-# `frame trace` line is also checked for forbidden poster/video flags. The first
-# live video latency is reported (and bounded once a regression cap is set).
+# `frame trace` line is also checked for forbidden poster/video flags, and `slot 1`
+# must not appear until the first live frame has held ~750 ms.
 #
 # Timing is enforced on the BEST of N runs (default 5): the headless compositor's
 # configure round-trip alone swings by hundreds of milliseconds with machine load
@@ -59,6 +59,7 @@ first_frame_flags() { # log
   case "$line" in *poster=false*) ;; *) echo "first frame carried a poster"; bad=1 ;; esac
   case "$line" in *" video=false "*) ;; *) echo "first frame carried video"; bad=1 ;; esac
   case "$line" in *video_next=false*) ;; *) echo "first frame carried the next video"; bad=1 ;; esac
+  case "$line" in *hidden=true*) ;; *) echo "first frame drew the UI scene (not the clean hidden draw)"; bad=1 ;; esac
   return "$bad"
 }
 
@@ -115,8 +116,25 @@ first_frame_pixels() { # pam
   return "$bad"
 }
 
-# Non-timing checks for one run: the clean first frame. Prints the pixel report;
-# non-zero on any violation.
+# Print complaints about the deferred slot 1 (design: created only after the
+# first live frame has held ~750 ms); non-zero if any.
+slot1_deferral() { # log
+  local log=$1 live slot
+  live="$(grep -m1 'first live video presented' "$log" | grep -oE 't_ms=[0-9]+' | cut -d= -f2)"
+  slot="$(grep -m1 'slot 1 ready' "$log" | grep -oE 't_ms=[0-9]+' | cut -d= -f2)"
+  if [ -z "$slot" ]; then
+    echo "slot 1 was never created after the first live frame"
+    return 1
+  fi
+  if [ -n "$live" ] && [ "$slot" -lt $((live + 700)) ]; then
+    echo "slot 1 ready (t_ms=$slot) was not deferred past the first live frame (t_ms=$live) + 700 ms"
+    return 1
+  fi
+  return 0
+}
+
+# Non-timing checks for one run: clean first frame + deferred slot 1. Prints the
+# pixel report; non-zero on any violation.
 checks() { # log pam
   local log=$1 pam=$2 bad=0 out rc
   local fft
@@ -135,6 +153,12 @@ checks() { # log pam
     bad=1
   else
     echo "  $out"
+  fi
+  rc=0
+  out="$(slot1_deferral "$log")" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "$out" | sed 's/^/VIOLATION: /'
+    bad=1
   fi
   return "$bad"
 }
@@ -193,6 +217,7 @@ selftest() {
  INFO qgreet_render::wl: frame trace elapsed_ms=400 serial=0 hidden=true poster=false poster_alpha=0.000 video=false video_next=false video_mix=0.000 video_alpha=0.000 dip_alpha=0.000 title_dip_alpha=0.000 video_frame=0 video_time_ms=-1 video_next_time_ms=-1
  INFO qgreet_render::wl: first frame presented first_frame_ms=120 t_ms=400
  INFO qgreet_render::wl: first live video presented first_video_ms=280 t_ms=560
+ INFO qgreet_render::startup: startup stage="slot 1 ready" t_ms=1400
 EOF
   write_pam "$d/good.pam" 0 0 0 255 8 8
 
@@ -229,6 +254,9 @@ EOF
   sed 's/video=false/video=true/' "$good" >"$d/video.log"
   expect_bad "video in the first frame" "$d/video.log" "$d/good.pam" check 400 "carried video"
 
+  sed 's/hidden=true/hidden=false/' "$good" >"$d/visible.log"
+  expect_bad "UI scene in the first frame" "$d/visible.log" "$d/good.pam" check 400 "not the clean hidden draw"
+
   write_pam "$d/bright.pam" 200 200 200 255 8 8
   expect_bad "non-dark first frame" "$good" "$d/bright.pam" check 400 "not dark"
 
@@ -240,6 +268,9 @@ EOF
 
   expect_bad "first live video over the regression cap" "$good" "$d/good.pam" check 200 \
     "over the 200 ms regression cap"
+
+  sed 's/slot 1 ready" t_ms=1400/slot 1 ready" t_ms=600/' "$good" >"$d/slot1.log"
+  expect_bad "slot 1 not deferred" "$d/slot1.log" "$d/good.pam" check 400 "was not deferred"
 
   # With no cap configured the video latency is reported, not failed.
   expect_ok "live video report-only" "$good" "$d/good.pam" check ""

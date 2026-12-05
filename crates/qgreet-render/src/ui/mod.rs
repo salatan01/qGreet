@@ -4,6 +4,7 @@
 
 pub(crate) mod animation;
 pub(crate) mod card;
+pub(crate) mod prewarm;
 pub(crate) mod text;
 pub(crate) mod theme;
 pub(crate) mod title;
