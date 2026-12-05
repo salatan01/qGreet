@@ -756,33 +756,41 @@ rig are not representative.
    reference GPU is in `docs/PERF.md`; the real panel is the authority for whether the owner
    sees a hitch.
 
-4. **Real audio at the configured volume** (`[U]`; the real qgreet unit). The installed config
-   sets `"audio": true` and `"volume": 20`, so the greeter must bring the default sink to
-   exactly 20 %, never louder, **and the renderer must open a real output stream**. The M6
-   silent-audio bug was exactly the old behaviour: the sink reached `0.20` and
-   `audio gate applied (400 ms ramp) enabled=true` was logged, while mpv kept its null AO and
-   actually produced no sound. Listen across a video start, then paste the sink volume *and* the
-   stream the renderer opened, in the same greeter session:
+4. **Real audio at the configured volume, on every play** (`[U]`; the real qgreet unit). The
+   installed config sets `"audio": true` and `"volume": 20`, so the greeter must bring the
+   default sink to exactly 20 %, never louder, **and the renderer must open a real output
+   stream on every play**. Two silent-audio bugs shipped here. The first (M6) opened **no**
+   stream at all: the sink reached `0.20` and `audio gate applied (400 ms ramp) enabled=true`
+   was logged while mpv kept its null AO. The second opened a stream on only one of the two
+   alternating mpv slots, so with `playback: 3` the **2nd, 4th, ... plays were silent** (the
+   lazily created slot kept `ao=null`). Set the greeter to play at least four times and listen
+   to *every* play end to end (≈60 s for a 15 s clip at `playback: 3`), then paste the sink
+   volume *and* the streams the renderer opened:
 
    ```
+   # in ~/.config/qgreet/config.json set: "playback": 3  (four plays), "audio": true
    systemctl --user restart qgreet
-   # listen once the video starts, then run both:
+   # listen to every play for ~60 s; run the sink check and, between plays, the stream check:
    wpctl get-volume @DEFAULT_AUDIO_SINK@
    pw-dump | jq -r '.[] | select(.info.props["media.class"]=="Stream/Output/Audio")
      | "\(.info.state) app=\(.info.props["application.name"]) node=\(.info.props["node.name"])"'
    ```
 
-   Expect `Volume: 0.20` and at least one `running ... app=mpv` line. If the volume is not
-   20 %, the audio is silent, or no `app=mpv` stream appears, also paste:
+   Expect `Volume: 0.20`, and a `running ... app=mpv` line on **every** play. Because the two
+   mpv slots alternate per play, run the `pw-dump` line at least twice during different plays
+   (a good moment is the first play and the second): a silent play is exactly the one whose
+   `app=mpv` node is `suspended` or absent. If any play is silent, or the volume is not 20 %,
+   also paste:
 
    ```
-   journalctl --user -u qgreet -b --since '1 min ago' -o cat | \
+   journalctl --user -u qgreet -b --since '2 min ago' -o cat | \
      grep -E 'audio gate applied|rejected the audio output driver|could not reload the audio output'
    ```
 
-   The fix makes the renderer log a `WARN ... mpv rejected the audio output driver` or
-   `mpv could not reload the audio output` line whenever the gate opens but mpv cannot open a
-   real device, so either WARN is the exact failure signature to report.
+   A `WARN ... mpv rejected the audio output driver` or `mpv could not reload the audio output`
+   line, or a `crossfade started ... incoming=N` pair whose `incoming` slot never shows a
+   running `app=mpv` stream, is the exact failure signature to report. `audio gate applied (400
+   ms ramp)` must appear **once**, not per play.
 
 5. **Zero resident memory after unlock** (`[U]`; the real qgreet unit). After an unlock,
    neither process may stay resident. Swipe up (or press Enter) to unlock, then check within a
@@ -823,9 +831,10 @@ top to bottom; each section has the exact copy-pasteable commands.
       live frame, no render-thread text raster.
 - [ ] M6 §3 **Heavy-clip startup window** — paste the `== C` block (renderer-owed <= two source
       intervals).
-- [ ] M6 §4 **Real audio at volume 20** — listen for sound across a video start, then paste
-      `wpctl get-volume @DEFAULT_AUDIO_SINK@` (expect `Volume: 0.20`) **and** the `pw-dump`
-      `Stream/Output/Audio` line (expect a `running app=mpv` node).
+- [ ] M6 §4 **Real audio at volume 20 on every play** — set `playback: 3` (four plays), listen
+      to **every** play for ~60 s, then paste `wpctl get-volume @DEFAULT_AUDIO_SINK@` (expect
+      `Volume: 0.20`) **and** the `pw-dump` `Stream/Output/Audio` line taken during two
+      different plays (expect a `running app=mpv` node on each; the two slots alternate).
 - [ ] M6 §5 **Zero resident memory after unlock** — `pgrep -a qgreet` and
       `pgrep -a qgreet-render` print nothing after an unlock.
 - [ ] M6 §6 **Section 7 targets on the real login** — paste the `scripts/perf.sh --attach 60`

@@ -230,6 +230,10 @@ struct Slot {
     /// reason.
     sent_volume: Option<f64>,
     sent_mute: Option<bool>,
+    /// The last `ao` driver written to this slot. Per slot, not per worker: a
+    /// slot created while the gate is already open (the lazily built slot 1)
+    /// must be switched to the real output itself, or it plays silently.
+    sent_ao: Option<&'static str>,
     /// mpv's own counters, kept up to date by property observations (never a
     /// blocking read): the frame's pts, dropped/delayed/mistimed frames and the
     /// decoded frame rate. Logged per rendered frame and per frame-stats window.
@@ -309,9 +313,6 @@ struct Worker {
     retire_at: Option<Instant>,
     retire_slot: Option<usize>,
     queued_next: Option<String>,
-    /// The `ao` driver currently written to the slots; `None` until applied.
-    /// Writing `ao` every worker pass reconfigured the audio output constantly.
-    ao_driver: Option<&'static str>,
     shared: Arc<Shared>,
     events: Sender<Event>,
     wakeup: Wakeup,
@@ -528,6 +529,12 @@ impl Worker {
                 if let Some(entry) = self.slots.get_mut(index) {
                     *entry = Some(slot);
                 }
+                // A slot created while the gate is already open (the lazily
+                // built slot 1) must open the real audio output now, before its
+                // file loads: `create_mpv` starts it on `ao=null`, and the gate
+                // edge that ran earlier never saw this slot.
+                let ao = self.desired_ao();
+                self.set_ao(ao);
                 Ok(true)
             }
             Err(error) => {
@@ -679,6 +686,7 @@ impl Worker {
             param_height: 0,
             sent_volume: None,
             sent_mute: None,
+            sent_ao: None,
             pts_ms: None,
             drop_count: 0,
             delayed_count: 0,
@@ -1902,19 +1910,22 @@ impl Worker {
         }
     }
 
-    fn set_ao(&mut self, driver: &'static str) {
-        // Applying `ao` reconfigures the audio output, so only do it when the
-        // driver actually changes (the tick used to rewrite it every pass).
-        if self.ao_driver == Some(driver) {
-            return;
+    /// The output driver a slot should use right now: the real default list
+    /// while the gate is audible (enabled, allowed, not a dry run), otherwise
+    /// the null output. `is_muted()` is false from the moment the gate opens
+    /// until a down-ramp finishes, so the real driver also covers the tail of a
+    /// fade-out.
+    fn desired_ao(&self) -> &'static str {
+        if !self.audio.is_muted() && self.audio_allowed && !self.dry_volume {
+            AUDIBLE_AO
+        } else {
+            "null"
         }
-        self.ao_driver = Some(driver);
+    }
+
+    fn set_ao(&mut self, driver: &'static str) {
         for slot in self.slots.iter_mut().flatten() {
-            if let Err(error) = slot.mpv.set_property("ao", driver.to_owned()) {
-                // Ignoring this was how the silent-audio bug hid: the gate log
-                // said "applied" while mpv had no audio output at all.
-                tracing::warn!(%error, driver, "mpv rejected the audio output driver");
-            }
+            set_slot_ao(slot, driver);
         }
     }
 
@@ -1939,6 +1950,19 @@ fn set_mute(slot: &mut Slot, mute: bool) {
     if slot.sent_mute != Some(mute) {
         slot.sent_mute = Some(mute);
         ignore_result(slot.mpv.set_property("mute", mute));
+    }
+}
+
+/// Write `ao` only when the slot's driver changes: applying it reconfigures the
+/// audio output. A rejected driver is the silent-play failure mode, so it is
+/// logged, never discarded.
+fn set_slot_ao(slot: &mut Slot, driver: &'static str) {
+    if slot.sent_ao == Some(driver) {
+        return;
+    }
+    slot.sent_ao = Some(driver);
+    if let Err(error) = slot.mpv.set_property("ao", driver.to_owned()) {
+        tracing::warn!(%error, driver, "mpv rejected the audio output driver");
     }
 }
 
@@ -2446,7 +2470,6 @@ pub(super) fn spawn(
                 retire_at: None,
                 retire_slot: None,
                 queued_next: None,
-                ao_driver: None,
                 shared,
                 events: events.clone(),
                 wakeup,
