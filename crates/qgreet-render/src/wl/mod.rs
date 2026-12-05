@@ -1306,7 +1306,7 @@ impl State {
         // textures ready (uploads are cheap; shaping was the cost).
         if let (Some((physical, scale)), Some(gl)) = (target, self.gl.as_mut()) {
             self.card
-                .prepare(gl, physical, scale, chrono::Local::now(), 0.0);
+                .prepare(gl, physical, scale, &jiff::Zoned::now(), 0.0);
         }
         if let Some((physical, _)) = target {
             self.card_prewarmed = Some(physical);
@@ -1340,13 +1340,13 @@ impl State {
             }
             let runs = self
                 .card
-                .collect_runs(physical, scale, chrono::Local::now(), 0.0);
+                .collect_runs(physical, scale, &jiff::Zoned::now(), 0.0);
             tracing::info!(runs = runs.len(), "asking the text shaper to prewarm");
             prewarm.request(runs);
             self.prewarm_target = Some((physical, scale));
         } else if let Some(gl) = self.gl.as_mut() {
             self.card
-                .prepare(gl, physical, scale, chrono::Local::now(), 0.0);
+                .prepare(gl, physical, scale, &jiff::Zoned::now(), 0.0);
             self.card_prewarmed = Some(physical);
             startup::mark("card text prewarmed (synchronous)");
         }
@@ -1862,7 +1862,7 @@ impl State {
                 return;
             };
             self.card
-                .prepare(gl, physical, scale, chrono::Local::now(), 0.0);
+                .prepare(gl, physical, scale, &jiff::Zoned::now(), 0.0);
             self.card_prewarmed = Some(physical);
             tracing::info!(
                 scale,
@@ -1939,7 +1939,7 @@ impl State {
                 physical,
                 render_scale,
                 visual,
-                chrono::Local::now(),
+                &jiff::Zoned::now(),
                 animation_now,
             );
             let has_video = self

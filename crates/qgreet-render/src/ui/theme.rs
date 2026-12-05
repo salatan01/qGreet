@@ -5,9 +5,7 @@
 //! logical pixels computed from the output's logical size, so the card keeps
 //! its physical size on HiDPI outputs.
 
-use chrono::format::{Item, StrftimeItems};
-use chrono::{DateTime, Local};
-use std::fmt::Write;
+use jiff::Zoned;
 
 /// Card width = clamp(0.18 x output width, 300, 460) logical px.
 const CARD_WIDTH_FRACTION: f32 = 0.18;
@@ -251,36 +249,27 @@ pub fn worst_case_card_background() -> [f32; 3] {
 
 /// Format the clock with the user's format, falling back to `%H:%M` when the
 /// format is invalid. Never panics on a bad config value.
-pub fn format_clock(now: DateTime<Local>, format: &str) -> String {
+pub fn format_clock(now: &Zoned, format: &str) -> String {
     format_or(now, format, DEFAULT_TIME_FORMAT)
 }
 
 /// Format the date with the user's format, falling back to the default date.
-pub fn format_date(now: DateTime<Local>, format: &str) -> String {
+pub fn format_date(now: &Zoned, format: &str) -> String {
     format_or(now, format, DEFAULT_DATE_FORMAT)
 }
 
-fn format_or(now: DateTime<Local>, format: &str, fallback: &str) -> String {
+fn format_or(now: &Zoned, format: &str, fallback: &str) -> String {
     let format = if format.trim().is_empty() {
         fallback
     } else {
         format
     };
-    let parsed: Vec<Item<'_>> = StrftimeItems::new(format).collect();
-    let chosen: Vec<Item<'_>> = if parsed.iter().any(|item| matches!(item, Item::Error)) {
-        StrftimeItems::new(fallback).collect()
-    } else {
-        parsed
-    };
-    let mut out = String::new();
-    // Validated items cannot fail, but a failed write must still not panic.
-    if write!(out, "{}", now.format_with_items(chosen.into_iter())).is_err() {
-        out.clear();
-        if write!(out, "{}", now.format(fallback)).is_err() {
-            out.push_str("--");
-        }
-    }
-    out
+    // `strtime::format` reports a bad specifier as an error instead of
+    // panicking (unlike `Zoned::strftime`'s `Display` impl), so the fallback
+    // is reachable. A failed fallback is impossible for the fixed constants.
+    jiff::fmt::strtime::format(format, now)
+        .or_else(|_| jiff::fmt::strtime::format(fallback, now))
+        .unwrap_or_else(|_| "--".to_owned())
 }
 
 /// The shown name: the configured value, else `$USER`, else a neutral word.
@@ -304,12 +293,11 @@ pub fn initial(name: &str) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Local, TimeZone};
 
-    fn moment(hour: u32, minute: u32) -> DateTime<Local> {
-        Local
-            .with_ymd_and_hms(2026, 12, 2, hour, minute, 7)
-            .single()
+    fn moment(hour: u32, minute: u32) -> Zoned {
+        jiff::civil::date(2026, 12, 2)
+            .at(hour as i8, minute as i8, 7, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
             .expect("a valid local time")
     }
 
@@ -371,26 +359,26 @@ mod tests {
 
     #[test]
     fn an_invalid_format_falls_back_instead_of_panicking() {
-        assert_eq!(format_clock(moment(9, 5), "%Q"), "09:05");
-        assert_eq!(format_clock(moment(9, 5), ""), "09:05");
-        assert_eq!(format_date(moment(9, 5), "%Q"), "Wednesday, 2 December");
+        assert_eq!(format_clock(&moment(9, 5), "%v"), "09:05");
+        assert_eq!(format_clock(&moment(9, 5), ""), "09:05");
+        assert_eq!(format_date(&moment(9, 5), "%v"), "Wednesday, 2 December");
         // A valid custom format is honoured.
-        assert_eq!(format_clock(moment(21, 7), "%I:%M %p"), "09:07 PM");
+        assert_eq!(format_clock(&moment(21, 7), "%I:%M %p"), "09:07 PM");
     }
 
     #[test]
     fn the_clock_text_changes_once_a_minute() {
-        let a = format_clock(moment(9, 5), DEFAULT_TIME_FORMAT);
-        let b = format_clock(moment(9, 5), DEFAULT_TIME_FORMAT);
-        let c = format_clock(moment(9, 6), DEFAULT_TIME_FORMAT);
+        let a = format_clock(&moment(9, 5), DEFAULT_TIME_FORMAT);
+        let b = format_clock(&moment(9, 5), DEFAULT_TIME_FORMAT);
+        let c = format_clock(&moment(9, 6), DEFAULT_TIME_FORMAT);
         assert_eq!(a, b);
         assert_ne!(a, c);
     }
 
     #[test]
     fn the_date_text_changes_once_a_day() {
-        let a = format_date(moment(0, 0), DEFAULT_DATE_FORMAT);
-        let b = format_date(moment(23, 59), DEFAULT_DATE_FORMAT);
+        let a = format_date(&moment(0, 0), DEFAULT_DATE_FORMAT);
+        let b = format_date(&moment(23, 59), DEFAULT_DATE_FORMAT);
         assert_eq!(a, b);
     }
 

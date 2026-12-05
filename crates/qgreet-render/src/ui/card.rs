@@ -7,8 +7,8 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Local};
 use cosmic_text::Weight;
+use jiff::Zoned;
 
 use crate::gl::{Gl, GlassDraw, Quad, Scene, ShapeDraw, TextDraw};
 use crate::ui::text::TextShaper;
@@ -492,7 +492,7 @@ impl Card {
         gl: &mut Gl,
         size_px: (u32, u32),
         scale: f32,
-        now: DateTime<Local>,
+        now: &Zoned,
         bob_time: f64,
     ) {
         self.prepare_with(gl, size_px, scale, now, bob_time);
@@ -503,7 +503,7 @@ impl Card {
         backend: &mut (impl TextBackend + ?Sized),
         size_px: (u32, u32),
         scale: f32,
-        now: DateTime<Local>,
+        now: &Zoned,
         bob_time: f64,
     ) {
         let _prepared = self.scene_with(
@@ -524,7 +524,7 @@ impl Card {
         &mut self,
         size_px: (u32, u32),
         scale: f32,
-        now: DateTime<Local>,
+        now: &Zoned,
         bob_time: f64,
     ) -> Vec<RunDesc> {
         self.collect = true;
@@ -581,7 +581,7 @@ impl Card {
         size_px: (u32, u32),
         scale: f32,
         visual: crate::ui::animation::Visual,
-        now: DateTime<Local>,
+        now: &Zoned,
         bob_time: f64,
     ) -> Scene {
         self.scene_with(gl, size_px, scale, visual, now, bob_time)
@@ -593,7 +593,7 @@ impl Card {
         size_px: (u32, u32),
         scale: f32,
         visual: crate::ui::animation::Visual,
-        now: DateTime<Local>,
+        now: &Zoned,
         bob_time: f64,
     ) -> Scene {
         let scale = if scale.is_finite() && scale > 0.0 {
@@ -670,7 +670,7 @@ impl Card {
         backend: &mut (impl TextBackend + ?Sized),
         layout: &Layout,
         scale: f32,
-        now: DateTime<Local>,
+        now: &Zoned,
         bob_time: f64,
     ) {
         let card = layout.card;
@@ -1064,12 +1064,10 @@ fn push_unique_key(values: &mut Vec<CacheKey>, value: CacheKey) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Local, TimeZone};
-
-    fn moment(hour: u32, minute: u32) -> DateTime<Local> {
-        Local
-            .with_ymd_and_hms(2026, 12, 2, hour, minute, 1)
-            .single()
+    fn moment(hour: u32, minute: u32) -> Zoned {
+        jiff::civil::date(2026, 12, 2)
+            .at(hour as i8, minute as i8, 1, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
             .expect("a valid local time")
     }
 
@@ -1107,7 +1105,7 @@ mod tests {
         let mut backend = FakeTextures::default();
         let size = (1600, 900);
         let scale = 1.25;
-        card.prepare_with(&mut backend, size, scale, moment(9, 5), 0.0);
+        card.prepare_with(&mut backend, size, scale, &moment(9, 5), 0.0);
 
         assert_eq!(backend.uploads, 6);
         assert_eq!(card.cache.len(), 6);
@@ -1139,7 +1137,7 @@ mod tests {
         let scale = 1.0;
 
         // Collection lists the runs and shapes nothing.
-        let runs = card.collect_runs(size, scale, moment(9, 5), 0.0);
+        let runs = card.collect_runs(size, scale, &moment(9, 5), 0.0);
         assert_eq!(runs.len(), 6, "the card scene needs six runs");
         assert_eq!(card.rasterisations(), 0, "collection never shapes");
 
@@ -1160,7 +1158,7 @@ mod tests {
         // The next scene build finds every run (text matches) and only uploads:
         // no shaping on the render thread.
         let mut backend = FakeTextures::default();
-        card.prepare_with(&mut backend, size, scale, moment(9, 5), 0.0);
+        card.prepare_with(&mut backend, size, scale, &moment(9, 5), 0.0);
         assert_eq!(backend.uploads, 6, "all six runs uploaded");
         assert_eq!(card.rasterisations(), 0, "no render-thread shaping");
     }
@@ -1169,7 +1167,7 @@ mod tests {
     fn the_clock_is_shaped_once_per_minute() {
         let mut card = Card::new();
         let start = card.rasterisations();
-        let clock = theme::format_clock(moment(9, 5), theme::DEFAULT_TIME_FORMAT);
+        let clock = theme::format_clock(&moment(9, 5), theme::DEFAULT_TIME_FORMAT);
         assert!(
             card.ensure(Role::Clock, &clock, 48.0, Weight::LIGHT)
                 .is_some()
@@ -1184,7 +1182,7 @@ mod tests {
         assert_eq!(card.rasterisations(), start + 1);
 
         // A new minute reshapes exactly once.
-        let next = theme::format_clock(moment(9, 6), theme::DEFAULT_TIME_FORMAT);
+        let next = theme::format_clock(&moment(9, 6), theme::DEFAULT_TIME_FORMAT);
         assert!(
             card.ensure(Role::Clock, &next, 48.0, Weight::LIGHT)
                 .is_some()
@@ -1304,8 +1302,8 @@ mod tests {
         let mut next_texture = 1;
         let mut previous = String::new();
         for offset in [0_i64, 1, 58, 59, 60] {
-            let now = start + chrono::Duration::seconds(offset);
-            let text = theme::format_clock(now, "%H:%M:%S");
+            let now = &start + jiff::Span::new().seconds(offset);
+            let text = theme::format_clock(&now, "%H:%M:%S");
             assert_ne!(text, previous);
             let drawn = card
                 .run_with(Role::Clock, &text, 48.0, Weight::LIGHT, |_, _, _| {
