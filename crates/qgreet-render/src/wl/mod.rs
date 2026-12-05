@@ -58,6 +58,7 @@ use crate::faults::{self, Fault};
 use crate::frame_stats::{FrameStats, Reasons};
 use crate::gl::{Frame, Gl, GlError, Scene, SurfaceGl, TextureRef};
 use crate::ipc::Ipc;
+use crate::startup;
 use crate::video::{self, Video, VideoMsg};
 
 /// How long the greeter waits for any input capability before failing open.
@@ -368,6 +369,7 @@ pub(crate) struct State {
     fault: Option<Fault>,
     start: Instant,
     first_frame_sent: bool,
+    first_video_frame_sent: bool,
     /// The protocol version we announced in `hello`; the supervisor's only
     /// mismatch signal is a plain `quit`, so this is how we recognise one.
     hello_protocol: u32,
@@ -511,6 +513,7 @@ impl Client {
                 return Err(Setup::Clean);
             }
         };
+        startup::mark("wayland connected");
         let qh = event_queue.handle();
 
         let compositor = match CompositorState::bind(&globals, &qh) {
@@ -572,6 +575,7 @@ impl Client {
         // EGL talks to the real libwayland display; the pointer is valid for as
         // long as the connection lives, which outlives every GL object.
         let display_ptr = conn.backend().display_ptr().cast::<c_void>();
+        startup::mark("globals bound");
         let mut gl = match Gl::new(display_ptr) {
             Ok(gl) => gl,
             Err(error) => {
@@ -579,6 +583,7 @@ impl Client {
                 return Err(Setup::Exit(Exit::NoEgl));
             }
         };
+        startup::mark("egl ready");
 
         // mpv is optional: without it the greeter still draws the gradient and
         // can be unlocked. The supervisor is told once (`failed` serial 0).
@@ -596,6 +601,7 @@ impl Client {
                     (None, Some(error.to_string()))
                 }
             };
+        startup::mark("video handle ready");
 
         // The poster is loaded before the first frame so the video looks
         // instant (5b). A missing or corrupt file just means the gradient.
@@ -603,6 +609,7 @@ impl Client {
             .poster
             .as_deref()
             .and_then(|path| load_poster(&mut gl, path));
+        startup::mark("poster ready");
 
         let ipc = match args.ipc_fd {
             Some(fd) => match Ipc::from_fd(fd) {
@@ -621,6 +628,7 @@ impl Client {
                 None
             }
         };
+        startup::mark("ipc ready");
 
         let mut state = State {
             registry: RegistryState::new(&globals),
@@ -643,6 +651,7 @@ impl Client {
             fault,
             start,
             first_frame_sent: false,
+            first_video_frame_sent: false,
             hello_protocol: qgreet_proto::PROTOCOL_VERSION,
             any_input: false,
             input_deadline: start + NO_INPUT_GRACE,
@@ -726,8 +735,10 @@ impl Client {
             tracing::warn!(%error, "Wayland roundtrip failed; the compositor is gone");
             return Err(Setup::Clean);
         }
+        startup::mark("first roundtrip");
 
         self.state.send_hello();
+        startup::mark("hello sent");
         self.state.note_existing_capabilities();
         if let Some(error) = self.state.video_init_error.clone()
             && let Some(ipc) = self.state.ipc.as_mut()
@@ -751,11 +762,13 @@ impl Client {
         // first configure, which draws immediately. A later config or preferred
         // fractional scale event refreshes the cache.
         self.state.prewarm_card();
+        startup::mark("text prewarm done");
 
         if let Err(error) = self.event_queue.roundtrip(&mut self.state) {
             tracing::warn!(%error, "Wayland roundtrip failed while mapping surfaces");
             return Err(Setup::Clean);
         }
+        startup::mark("mapped");
         self.state.hotplug = true;
         self.state.start_standalone(args);
 
@@ -1275,6 +1288,7 @@ impl State {
         // shown until a video frame actually exists.
         if !self.started_once && self.video.as_ref().and_then(Video::texture).is_some() {
             self.started_once = true;
+            startup::mark("first live video published to UI");
             if self.poster.is_some() {
                 self.poster_started = Some(now);
                 redraw = true;
@@ -1843,6 +1857,16 @@ impl State {
                         pane.last_present = now;
                         presented = Some(now);
                         pane.frame_ready = false;
+                        if frame.video.is_some()
+                            && frame.video_alpha > 0.0
+                            && !self.first_video_frame_sent
+                        {
+                            self.first_video_frame_sent = true;
+                            tracing::info!(
+                                first_video_ms = startup::elapsed_ms(),
+                                "first live video presented"
+                            );
+                        }
                         let callback_delta_ms = self.callback_delta_ms;
                         let callback_wall_ms = self.callback_wall_ms;
                         tracing::debug!(
@@ -1856,7 +1880,7 @@ impl State {
                         );
                         if std::env::var("QGREET_FRAME_TRACE").as_deref() == Ok("1") {
                             tracing::info!(
-                                elapsed_ms = self.start.elapsed().as_millis(),
+                                elapsed_ms = startup::elapsed_ms(),
                                 serial,
                                 hidden,
                                 poster = frame.poster.is_some(),
@@ -1907,10 +1931,11 @@ impl State {
             return;
         }
         self.first_frame_sent = true;
-        let first_frame_ms = self.start.elapsed().as_millis();
+        let first_frame_ms = startup::elapsed_ms();
         // "Presented" here means the first EGL swap was committed to the
         // compositor; without wp_presentation this is the closest observable
         // point (`docs/PERF.md` records it).
+        startup::mark("first compositor swap");
         tracing::info!(first_frame_ms, "first frame presented");
         if let Some(ipc) = self.ipc.as_mut() {
             ipc.send(&RendererMsg::FirstFrame);

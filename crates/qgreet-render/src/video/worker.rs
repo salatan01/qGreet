@@ -25,6 +25,7 @@ use libmpv2::{EndFileReason, Format, Mpv, mpv_end_file_reason};
 use super::{STALL, VideoError, Wakeup, mpv_log_is_debug, progress};
 use crate::audio::Audio;
 use crate::gl::{self, GlError, TextureRef, VideoFbo};
+use crate::startup;
 
 /// Crossfade between two videos (`docs/ARCHITECTURE.md` 5c).
 pub(super) const CROSSFADE: Duration = Duration::from_millis(200);
@@ -299,6 +300,7 @@ struct Worker {
     last_audio_push: Instant,
     max_service_ms: f64,
     slow_services: u64,
+    first_video_published: bool,
     /// Per-stage durations of the worker pass in flight, reset each pass. Only
     /// read when a pass is slow, so it stays allocation-free at 500 Hz.
     trace: Vec<(&'static str, f64)>,
@@ -414,6 +416,11 @@ impl Worker {
     fn create_slot(&mut self, index: usize) -> Result<bool, GlError> {
         match self.new_slot() {
             Ok(slot) => {
+                startup::mark(if index == 0 {
+                    "slot 0 ready"
+                } else {
+                    "slot 1 ready"
+                });
                 tracing::info!(slot = index, "mpv slot ready");
                 if let Some(entry) = self.slots.get_mut(index) {
                     *entry = Some(slot);
@@ -435,6 +442,7 @@ impl Worker {
         let wake_tx = self.command_tx.clone();
         let hwdec = self.hwdec.clone();
         let mpv_cache = self.mpv_cache_dir();
+        let init_started = Instant::now();
         let mut mpv = Mpv::with_initializer(|init| {
             // Isolation: no user config, no scripts, no network, no terminal,
             // no key bindings, no OSC. The greeter is not a general player.
@@ -555,7 +563,11 @@ impl Worker {
         let fbo_a = unsafe { gl::create_shared_video_fbo(&self.gl, 1280, 720) }?;
         // SAFETY: as above.
         let fbo_b = unsafe { gl::create_shared_video_fbo(&self.gl, 1280, 720) }?;
-        tracing::info!("mpv initialised");
+        startup::mark("mpv render context ready");
+        tracing::info!(
+            init_ms = init_started.elapsed().as_millis(),
+            "mpv initialised"
+        );
         Ok(Slot {
             mpv,
             render,
@@ -1390,6 +1402,10 @@ impl Worker {
                 }
             }
             if published {
+                if self.active == Some(index) && !self.first_video_published {
+                    self.first_video_published = true;
+                    startup::mark("first video frame fence published");
+                }
                 changed = true;
                 active_frame |= self.active == Some(index);
             }
@@ -2165,6 +2181,7 @@ pub(super) fn spawn(
                 last_audio_push: Instant::now(),
                 max_service_ms: 0.0,
                 slow_services: 0,
+                first_video_published: false,
                 trace: Vec::new(),
             };
             let events = worker.events.clone();

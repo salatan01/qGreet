@@ -14,6 +14,7 @@ use qgreet_core::volume::{self, VolumeOpts};
 use qgreet_core::watcher::ConfigWatcher;
 use qgreet_proto::{PROTOCOL_VERSION, RendererMsg, SupervisorMsg, exit as exit_code};
 use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::time::{ClockId, clock_gettime};
 use std::collections::VecDeque;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -28,6 +29,17 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const READY_FALLBACK: Duration = Duration::from_secs(5);
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
+
+fn monotonic_now_ns() -> u128 {
+    let now = clock_gettime(ClockId::Monotonic);
+    (now.tv_sec.max(0) as u128)
+        .saturating_mul(1_000_000_000)
+        .saturating_add((now.tv_nsec as i64).max(0) as u128)
+}
+
+fn elapsed_ms_from(origin_ns: u128) -> u128 {
+    monotonic_now_ns().saturating_sub(origin_ns) / 1_000_000
+}
 const CRASH_LIMIT: usize = 3;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
@@ -58,13 +70,19 @@ struct ScanResult {
 }
 
 pub fn run(args: Args) -> i32 {
+    let start_mono_ns = monotonic_now_ns();
+    let started = Instant::now();
     let mut cfg_env = ConfigEnv::from_process();
     if let Some(path) = &args.config {
         cfg_env.config_override = Some(path.clone());
     }
     let (cfg, source) = config::load(&cfg_env);
     logging::init(&cfg.log_level);
-    let started = Instant::now();
+    tracing::info!(
+        start_mono_ns,
+        elapsed_ms = elapsed_ms_from(start_mono_ns),
+        "qgreetd monotonic startup origin"
+    );
     tracing::info!(
         config = %source,
         version = env!("CARGO_PKG_VERSION"),
@@ -80,13 +98,14 @@ pub fn run(args: Args) -> i32 {
         }
     };
     let engine = Engine::new(cfg, cfg_env, paths_env, history);
-    let mut supervisor = Supervisor::new(args, engine, started);
+    let mut supervisor = Supervisor::new(args, engine, started, start_mono_ns);
     supervisor.event_loop()
 }
 
 struct Supervisor {
     args: Args,
     start: Instant,
+    start_mono_ns: u128,
     engine: Engine,
     renderer: PathBuf,
     ipc: Option<Ipc>,
@@ -116,7 +135,7 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    fn new(args: Args, engine: Engine, start: Instant) -> Self {
+    fn new(args: Args, engine: Engine, start: Instant, start_mono_ns: u128) -> Self {
         let (scan_tx, scan_rx) = mpsc::channel();
         let (volume_tx, volume_rx) = mpsc::channel();
         let (config_tx, config_rx) = mpsc::channel();
@@ -134,6 +153,7 @@ impl Supervisor {
         Self {
             args,
             start,
+            start_mono_ns,
             engine,
             renderer,
             ipc: None,
@@ -225,11 +245,12 @@ impl Supervisor {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .process_group(0);
+        command.env("QGREET_START_MONO_NS", self.start_mono_ns.to_string());
 
         match command.spawn() {
             Ok(child) => {
                 let pid = child.id();
-                let elapsed_ms = self.start.elapsed().as_millis();
+                let elapsed_ms = elapsed_ms_from(self.start_mono_ns);
                 tracing::info!(
                     pid,
                     renderer = %self.renderer.display(),
@@ -351,7 +372,12 @@ impl Supervisor {
                     self.exit_reason = Some(ExitReason::ProtocolMismatch);
                     return;
                 }
-                tracing::info!(pid, outputs = ?outputs, "renderer hello");
+                tracing::info!(
+                    pid,
+                    outputs = ?outputs,
+                    elapsed_ms = elapsed_ms_from(self.start_mono_ns),
+                    "renderer hello"
+                );
                 self.hello_seen = true;
                 self.hello_deadline = None;
                 self.last_heartbeat = Instant::now();
@@ -362,10 +388,17 @@ impl Supervisor {
                 self.last_heartbeat = Instant::now();
             }
             RendererMsg::FirstFrame => {
-                tracing::info!("first frame presented");
+                tracing::info!(
+                    elapsed_ms = elapsed_ms_from(self.start_mono_ns),
+                    "first frame presented"
+                );
                 if !self.ready_sent {
                     self.ready_sent = true;
                     notify::ready();
+                    tracing::info!(
+                        elapsed_ms = elapsed_ms_from(self.start_mono_ns),
+                        "READY sent"
+                    );
                 }
             }
             RendererMsg::Started { serial } => {
@@ -853,6 +886,7 @@ mod tests {
                 history::History::default(),
             ),
             Instant::now(),
+            monotonic_now_ns(),
         );
         assert_eq!(supervisor.backoff(), Duration::from_millis(200));
         supervisor.failures.push_back(Instant::now());

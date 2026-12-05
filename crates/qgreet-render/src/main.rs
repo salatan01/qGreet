@@ -14,6 +14,7 @@ mod gl;
 mod ipc;
 mod locale;
 mod logging;
+mod startup;
 mod ui;
 mod video;
 mod wl;
@@ -25,12 +26,14 @@ fn main() {
     // The clock starts before anything else so the first-frame log measures the
     // whole renderer start, not just the event loop.
     let start = Instant::now();
+    startup::init();
     // libmpv requires LC_NUMERIC=C. `setlocale` is process-global and not
     // thread-safe, so this runs before `wl::run` spawns any thread or libmpv is
     // created; a failure only degrades video, so it is logged and we carry on.
     let locale_error = locale::ensure_numeric_locale().err();
     logging::install_panic_hook();
     logging::init("info");
+    startup::mark("renderer entry");
     if let Some(error) = locale_error {
         tracing::warn!(%error, "cannot set LC_NUMERIC=C; libmpv may fail to initialise");
     }

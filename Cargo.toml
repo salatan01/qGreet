@@ -32,7 +32,7 @@ fastrand = "2.5.0"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 # supervisor
 notify = "9.0.0"
-rustix = { version = "1.1.6", features = ["process", "fs", "net", "event"] }
+rustix = { version = "1.1.6", features = ["process", "fs", "net", "event", "time"] }
 signal-hook = "0.4.6"
 sd-notify = "0.5.0"
 # renderer (M3+; these link or dlopen C libraries, never use them in qgreetd)
