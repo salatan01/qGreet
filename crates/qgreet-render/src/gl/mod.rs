@@ -309,6 +309,10 @@ impl Gl {
             gpu_timers,
             glass_failed: false,
             alpha_check,
+            capture_first: std::env::var_os("QGREET_CAPTURE_FIRST_FRAME")
+                .map(std::path::PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty()),
+            captured_first: false,
             alpha_frames: 0,
             alpha_failures: 0,
             alpha_min: 255,
@@ -1653,6 +1657,12 @@ pub(crate) struct SurfaceGl {
     glass_failed: bool,
     /// Dev/evidence only: read default-framebuffer alpha after each frame.
     alpha_check: bool,
+    /// Dev/evidence only: write the first committed frame here as a binary PPM
+    /// (`QGREET_CAPTURE_FIRST_FRAME`); `None` disables it. This is what proves
+    /// the clean first swap from real pixels, not just a log label.
+    capture_first: Option<std::path::PathBuf>,
+    /// Whether `capture_first` has been written already.
+    captured_first: bool,
     alpha_frames: u64,
     alpha_failures: u64,
     /// Lowest alpha seen since the last summary.
@@ -1668,6 +1678,10 @@ pub(crate) struct SurfaceGl {
 /// One output's frame: the gradient, the poster and the video, each faded.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Frame {
+    /// The first committed frame of a surface is the solid dark clear alone:
+    /// no gradient, poster, video or UI. It keeps the very first compositor
+    /// swap cheap and trustworthy regardless of how early media is ready.
+    pub solid: bool,
     pub poster: Option<TextureRef>,
     pub video: Option<TextureRef>,
     /// The incoming video during a crossfade (`docs/ARCHITECTURE.md` 5c).
@@ -1697,6 +1711,14 @@ impl Frame {
     /// Gradient only, the M3 behaviour and the fallback for every failure.
     pub(crate) fn gradient() -> Self {
         Self::default()
+    }
+
+    /// The clean dark first swap: the clear colour and nothing else.
+    pub(crate) fn solid_dark() -> Self {
+        Self {
+            solid: true,
+            ..Self::default()
+        }
     }
 }
 
@@ -1791,58 +1813,60 @@ impl SurfaceGl {
                 .blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             self.gl.bind_vertex_array(Some(self.vao));
 
-            self.gpu_begin(Stage::Video);
-            self.draw_gradient(1.0);
-            if let Some(poster) = frame.poster
-                && frame.poster_alpha > 0.0
-            {
-                self.draw_texture(poster, frame.poster_alpha, output_aspect);
-            }
-            if let Some(video) = frame.video
-                && frame.video_alpha > 0.0
-            {
-                self.draw_texture(video, frame.video_alpha, output_aspect);
-            }
-            if let Some(next) = frame.video_next
-                && frame.video_mix > 0.0
-            {
-                // Fade the incoming video in over the outgoing one; the worker
-                // only retires the old slot after this window.
-                self.draw_texture(next, frame.video_alpha * frame.video_mix, output_aspect);
-            }
-            if frame.dip_alpha > 0.0 {
-                // The dip is the gradient itself fading in and out over the
-                // video, so a hard cut at the midpoint is never visible.
-                self.draw_gradient(frame.dip_alpha);
-            }
-            self.gpu_end(Stage::Video);
-            if let Some(scene) = scene {
-                self.gpu_begin(Stage::UiBefore);
-                if let Some(shadow) = &scene.shadow {
-                    self.draw_shape(shadow, viewport);
+            if !frame.solid {
+                self.gpu_begin(Stage::Video);
+                self.draw_gradient(1.0);
+                if let Some(poster) = frame.poster
+                    && frame.poster_alpha > 0.0
+                {
+                    self.draw_texture(poster, frame.poster_alpha, output_aspect);
                 }
-                self.gpu_end(Stage::UiBefore);
-                if let Some(glass) = &scene.glass {
-                    self.gpu_begin(Stage::Glass);
-                    let blurred =
-                        frame
-                            .video
-                            .filter(|_| frame.video_alpha > 0.0)
-                            .is_some_and(|video| {
-                                self.draw_glass(glass, video, output_aspect, frame.video_frame)
-                            });
-                    if !blurred {
-                        self.draw_shape(&glass.fallback(), viewport);
+                if let Some(video) = frame.video
+                    && frame.video_alpha > 0.0
+                {
+                    self.draw_texture(video, frame.video_alpha, output_aspect);
+                }
+                if let Some(next) = frame.video_next
+                    && frame.video_mix > 0.0
+                {
+                    // Fade the incoming video in over the outgoing one; the worker
+                    // only retires the old slot after this window.
+                    self.draw_texture(next, frame.video_alpha * frame.video_mix, output_aspect);
+                }
+                if frame.dip_alpha > 0.0 {
+                    // The dip is the gradient itself fading in and out over the
+                    // video, so a hard cut at the midpoint is never visible.
+                    self.draw_gradient(frame.dip_alpha);
+                }
+                self.gpu_end(Stage::Video);
+                if let Some(scene) = scene {
+                    self.gpu_begin(Stage::UiBefore);
+                    if let Some(shadow) = &scene.shadow {
+                        self.draw_shape(shadow, viewport);
                     }
-                    self.gpu_end(Stage::Glass);
+                    self.gpu_end(Stage::UiBefore);
+                    if let Some(glass) = &scene.glass {
+                        self.gpu_begin(Stage::Glass);
+                        let blurred =
+                            frame
+                                .video
+                                .filter(|_| frame.video_alpha > 0.0)
+                                .is_some_and(|video| {
+                                    self.draw_glass(glass, video, output_aspect, frame.video_frame)
+                                });
+                        if !blurred {
+                            self.draw_shape(&glass.fallback(), viewport);
+                        }
+                        self.gpu_end(Stage::Glass);
+                    }
+                    self.gpu_begin(Stage::UiAfter);
+                    for shape in &scene.shapes {
+                        self.draw_shape(shape, viewport);
+                    }
+                    self.draw_texts(&scene.texts, viewport);
+                    self.draw_texts(&scene.titles, viewport);
+                    self.gpu_end(Stage::UiAfter);
                 }
-                self.gpu_begin(Stage::UiAfter);
-                for shape in &scene.shapes {
-                    self.draw_shape(shape, viewport);
-                }
-                self.draw_texts(&scene.texts, viewport);
-                self.draw_texts(&scene.titles, viewport);
-                self.gpu_end(Stage::UiAfter);
             }
 
             self.check_alpha(scene);
@@ -1852,6 +1876,9 @@ impl SurfaceGl {
             self.gl.color_mask(true, true, true, true);
             self.gl.bind_vertex_array(None);
             self.gl.disable(glow::BLEND);
+        }
+        if frame.solid {
+            self.capture_first_frame();
         }
         // Cheap enough every 30 frames and still catches anything a draw
         // command dropped. Never fails the frame: fail open.
@@ -1926,6 +1953,65 @@ impl SurfaceGl {
 
         points.retain(|(_, x, y)| *x >= 0 && *y >= 0 && *x < w && *y < h);
         points
+    }
+
+    /// Dev/evidence only: write the first committed frame to `capture_first` as
+    /// a binary PAM (P7, RGBA, top row first). Proves the clean first swap from
+    /// real pixels, alpha included. A failure is logged and never fails the
+    /// frame.
+    fn capture_first_frame(&mut self) {
+        let Some(path) = self.capture_first.clone() else {
+            return;
+        };
+        if self.captured_first {
+            return;
+        }
+        self.captured_first = true;
+        let (width, height) = (self.width.get(), self.height.get());
+        let mut rgba = vec![0u8; width as usize * height as usize * 4];
+        // SAFETY: the default framebuffer is bound and this context is current;
+        // the slice is exactly width*height*4 bytes for an RGBA/UNSIGNED_BYTE
+        // read at the origin.
+        unsafe {
+            self.gl.read_pixels(
+                0,
+                0,
+                width as i32,
+                height as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(rgba.as_mut_slice())),
+            );
+        }
+        let mut pam = Vec::with_capacity(rgba.len() + 64);
+        pam.extend_from_slice(
+            format!(
+                "P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH 4\nMAXVAL 255\n\
+                 TUPLTYPE RGB_ALPHA\nENDHDR\n"
+            )
+            .as_bytes(),
+        );
+        // GL's origin is bottom-left; PAM stores rows top-down.
+        let row_bytes = width as usize * 4;
+        for row in (0..height as usize).rev() {
+            let Some(row_px) = rgba.get(row * row_bytes..(row + 1) * row_bytes) else {
+                continue;
+            };
+            pam.extend_from_slice(row_px);
+        }
+        match std::fs::write(&path, &pam) {
+            Ok(()) => tracing::info!(
+                path = %path.display(),
+                width,
+                height,
+                "captured the first committed frame"
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                path = %path.display(),
+                "cannot write the first-frame capture"
+            ),
+        }
     }
 
     /// Dev/evidence only: verify the window framebuffer stayed opaque. A
@@ -2336,11 +2422,25 @@ fn poll_result(status: u32) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Api, BlurKey, GlassDraw, Quad, Scene, ShapeDraw, SurfaceGl, TextDraw, blur_reusable,
+        Api, BlurKey, Frame, GlassDraw, Quad, Scene, ShapeDraw, SurfaceGl, TextDraw, blur_reusable,
         fragment_source, poll_result, rows_bottom_up, vertex_source,
     };
     use crate::ui::animation::Visual;
     use crate::ui::theme;
+
+    #[test]
+    fn solid_dark_frame_carries_no_media_or_ui() {
+        let frame = Frame::solid_dark();
+        assert!(frame.solid, "the clean first swap must be the solid clear");
+        assert!(frame.poster.is_none());
+        assert!(frame.video.is_none());
+        assert!(frame.video_next.is_none());
+        assert_eq!(frame.dip_alpha, 0.0);
+        assert!(
+            !Frame::gradient().solid,
+            "every later frame draws the gradient"
+        );
+    }
 
     #[test]
     fn alpha_probes_cover_corners_shadow_and_card() {

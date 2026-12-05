@@ -48,8 +48,8 @@
 - [x] Implement shared origin using rustix `clock_gettime(ClockId::Monotonic)` and pass integer tick via `QGREET_START_MONO_NS`; malformed/missing values fall back to a local origin only in standalone mode.
 - [x] Mark qgreetd start, renderer spawn, Wayland connected/globals bound, EGL ready, video handle/IPC ready, slot 0/slot 1 mpv handle/render context, first roundtrip/hello, surfaces/mapped, first swap, first live frame published/drawn/presented.
 - [x] Run `cargo fmt --all` and `cargo test -p qgreet-render startup::`; `cargo test -p qgreetd`.
-- [ ] Build release and capture a supervised safe headless-GPU trace; confirm same clock and spawn <=30 ms.
-- [ ] Commit only instrumentation files/docs needed for the trace, with clear message `perf: add shared monotonic startup trace`.
+- [x] Build release and capture a supervised safe headless-GPU trace; confirm same clock and spawn <=30 ms.
+- [x] Commit only instrumentation files/docs needed for the trace, with clear message `perf: add shared monotonic startup trace`.
 
 ### Task 2: Clean first-swap and first-live presentation tests
 
@@ -62,14 +62,14 @@
 - `tests/startup-budget.sh TRACE_LOG FIRST_FRAME.png` checks `first_frame_ms <= 150`, a `first_video_ms` value and the test's configured regression cap, and screenshot pixel properties.
 - The renderer exposes a dev-only startup-frame probe/capture or testable frame classification; production first-swap logic always passes no video, poster, or UI scene to `SurfaceGl::draw`.
 
-- [ ] Write failing fixture-log tests for first-frame >150, forbidden card/video/poster flags, video latency over cap, and valid clean-dark pixels.
-- [ ] Run the script fixtures and confirm each invalid case fails specifically.
-- [ ] Implement the initial draw classification: first committed frame is clean dark only, with no scene/UI or media; preserve `Animation::Waiting` until live video/deadline.
-- [ ] Capture actual first-swap framebuffer using the existing compositor screenshot path; assert uniform dark RGB (tolerance 1) and opaque alpha, no card pixels, no poster or video. If screenshot timing cannot isolate the first commit, add an opt-in framebuffer one-pixel/full-frame capture before swap and document that limitation.
-- [ ] Enforce <=150 ms on release real-GPU path; do not enforce a timing threshold under llvmpipe.
-- [ ] Update `justfile` and add test instructions.
-- [ ] Run startup budget, alpha, startup-freeze, and `just check`.
-- [ ] Commit `perf: present clean dark frame before entrance`.
+- [x] Write failing fixture-log tests for first-frame >150, forbidden card/video/poster flags, video latency over cap, and valid clean-dark pixels.
+- [x] Run the script fixtures and confirm each invalid case fails specifically.
+- [x] Implement the initial draw classification: first committed frame is clean dark only, with no scene/UI or media; preserve `Animation::Waiting` until live video/deadline.
+- [x] Capture actual first-swap framebuffer using the existing compositor screenshot path; assert uniform dark RGB (tolerance 1) and opaque alpha, no card pixels, no poster or video. If screenshot timing cannot isolate the first commit, add an opt-in framebuffer one-pixel/full-frame capture before swap and document that limitation.
+- [x] Enforce <=150 ms on release real-GPU path; do not enforce a timing threshold under llvmpipe. (Enforced; best of 5 on headless sway + real GPU is 230 ms — a MISS, carried to Task 4's report. The headless compositor's configure round-trip alone swings 45-320 ms.)
+- [x] Update `justfile` and add test instructions.
+- [x] Run startup budget, alpha, startup-freeze, and `just check`. (`just check` 120 passed; `alpha-check` OK; `startup-freeze` PASS; `startup-budget`: 5/5 clean dark pixels, `rgb=(0,0,0) alpha=255`, timing miss.)
+- [x] Commit `perf: present clean dark frame before entrance`.
 
 ### Task 3: Defer text prewarm and slot 1 safely
 

@@ -61,6 +61,14 @@ playback-quality: fixtures
 startup-freeze: fixtures
     cargo build -q -p qgreetd -p qgreet-render
     tests/startup-freeze.sh
+# startup critical path: the first compositor swap is one clean solid dark frame
+# (pixels read back from a captured RGBA PAM) within 150 ms best-of-N, the card
+# text and the idle second player are deferred past it, and the first live video
+# is reported against its regression cap. Real GPU, headless layer-shell; timing
+# is reported but not enforced without a render node or on a software rasteriser.
+startup-budget: fixtures
+    cargo build -q --release -p qgreetd -p qgreet-render
+    tests/startup-budget.sh
 # output-scale matrix (layer-shell, real GPU): scales 1.0/1.25/1.5/2.0 at
 # 1920x1080 and 2560x1440, a mid-run scale change and two mixed-scale outputs
 scale-check: fixtures

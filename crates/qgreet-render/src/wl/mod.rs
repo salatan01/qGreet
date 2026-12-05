@@ -176,6 +176,9 @@ struct Pane {
     callback_armed: bool,
     /// The armed callback fired: this pane is due to draw on the next tick.
     frame_ready: bool,
+    /// The surface has committed at least one frame. Until it has, every draw
+    /// is the clean solid dark swap: no gradient, media or UI.
+    first_committed: bool,
 }
 
 impl std::fmt::Debug for Pane {
@@ -757,6 +760,7 @@ impl Client {
         } else {
             self.state.apply_monitors();
         }
+        startup::mark("surfaces created");
         // The pane now exists and holds the output's integer scale and size.
         // Warm the configured text before the mapping roundtrip delivers its
         // first configure, which draws immediately. A later config or preferred
@@ -1606,6 +1610,7 @@ impl State {
             last_present: Instant::now(),
             callback_armed: false,
             frame_ready: true,
+            first_committed: false,
         });
     }
 
@@ -1729,9 +1734,18 @@ impl State {
         // Text textures live in the share group, so the card is built once and
         // every pane can draw it. The scene's animation clock is the compositor
         // frame callback time, not a renderer-local timer.
-        // Fully transparent (before the entrance, after the unlock) or a dev
-        // `--no-ui` run: draw the video alone, exactly as if there were no UI.
-        let hidden = self.dev_no_ui || self.animation.is_hidden(animation_now);
+        // The very first commit on a surface is the clean solid dark swap: no
+        // gradient, poster, video or UI, so the first compositor frame stays
+        // cheap and trustworthy no matter how early media is ready.
+        let first_commit = self
+            .panes
+            .iter()
+            .find(|pane| pane.wl_surface() == surface)
+            .is_some_and(|pane| !pane.first_committed);
+        // Fully transparent (before the entrance, after the unlock), the first
+        // commit, or a dev `--no-ui` run: draw the video alone, exactly as if
+        // there were no UI.
+        let hidden = first_commit || self.dev_no_ui || self.animation.is_hidden(animation_now);
         let visual = self.animation.visual(animation_now);
         let mut scene = Scene::default();
         if !hidden && let Some(gl) = self.gl.as_mut() {
@@ -1833,6 +1847,12 @@ impl State {
                 let before = gl.blur_counts();
                 let uploads_before = self.card.uploads();
                 let draw_started = Instant::now();
+                let clean = if first_commit {
+                    Some(Frame::solid_dark())
+                } else {
+                    None
+                };
+                let frame = clean.as_ref().unwrap_or(frame);
                 let result: Result<(), GlError> = gl
                     .resize(physical.0, physical.1)
                     .and_then(|()| gl.draw(frame, scene));
@@ -1857,13 +1877,15 @@ impl State {
                         pane.last_present = now;
                         presented = Some(now);
                         pane.frame_ready = false;
+                        pane.first_committed = true;
                         if frame.video.is_some()
                             && frame.video_alpha > 0.0
                             && !self.first_video_frame_sent
                         {
                             self.first_video_frame_sent = true;
                             tracing::info!(
-                                first_video_ms = startup::elapsed_ms(),
+                                first_video_ms = self.start.elapsed().as_millis(),
+                                t_ms = startup::elapsed_ms(),
                                 "first live video presented"
                             );
                         }
@@ -1931,12 +1953,17 @@ impl State {
             return;
         }
         self.first_frame_sent = true;
-        let first_frame_ms = startup::elapsed_ms();
+        // The startup target is measured from the renderer's own start to the
+        // first presented frame (`docs/ARCHITECTURE.md` section 7, the metric
+        // recorded in `docs/PERF.md`). `t_ms` is the same instant on the shared
+        // CLOCK_MONOTONIC origin, for the cross-process stage trace.
+        let first_frame_ms = self.start.elapsed().as_millis();
+        let t_ms = startup::elapsed_ms();
         // "Presented" here means the first EGL swap was committed to the
         // compositor; without wp_presentation this is the closest observable
         // point (`docs/PERF.md` records it).
         startup::mark("first compositor swap");
-        tracing::info!(first_frame_ms, "first frame presented");
+        tracing::info!(first_frame_ms, t_ms, "first frame presented");
         if let Some(ipc) = self.ipc.as_mut() {
             ipc.send(&RendererMsg::FirstFrame);
         }
