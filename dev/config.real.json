@@ -1,7 +1,7 @@
 {
   "videoDirectory": "~/qSets/qGreet",
   "audio": false,
-  "volume": null,
+  "volume": 20,
   "poster": false,
   "logLevel": "debug"
 }

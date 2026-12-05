@@ -2,7 +2,7 @@
   "videoDirectory": "./fixtures/videos",
   "mode": "random",
   "playback": 2,
-  "volume": 30,
+  "volume": 20,
   "audio": false,
   "unmuteOnStart": true,
   "userName": "dev",

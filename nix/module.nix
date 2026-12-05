@@ -35,7 +35,7 @@ in
     settings = lib.mkOption {
       type = json.type;
       default = { };
-      example = { videoDirectory = "~/qSets/qGreet"; volume = 30; };
+      example = { videoDirectory = "~/qSets/qGreet"; volume = 20; };
       description = "System-wide defaults written to /etc/qgreet/config.json (overridden by the user's file).";
     };
   };

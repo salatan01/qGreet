@@ -66,6 +66,12 @@ startup-freeze: fixtures
 scale-check: fixtures
     cargo build -q -p qgreet-render
     tests/scale-check.sh
+# startup volume: the fake wpctl logs the default sink before and after; the sink
+# must become exactly the configured value, never louder, and the unmute rule
+# holds (no compositor, CI-safe)
+volume-check:
+    cargo build -q -p qgreetd -p qgreet-fake-render
+    tests/volume-check.sh
 # run the whole thing (supervisor + renderer) windowed on the CURRENT desktop, volume untouched
 dev: fixtures
     cargo run -q -p qgreetd -- --windowed
@@ -92,7 +98,7 @@ dev-real-noui:
 dev-overlay:
     @echo 'Overlay test: Enter or swipe unlocks, auto-exit in 45 s, emergency: Ctrl+Alt+F2 then `just panic`'
     @mkdir -p "$PWD/.dev/cache"
-    @jq '. + {audio: false, volume: null, maxLifetimeSec: 45}' dev/config.real.json > .dev/config.overlay.json
+    @jq '. + {audio: false, volume: 20, maxLifetimeSec: 45}' dev/config.real.json > .dev/config.overlay.json
     timeout --signal=TERM --kill-after=2s 50s env QGREET_DRY_VOLUME=1 QGREET_CONFIG="$PWD/.dev/config.overlay.json" XDG_STATE_HOME="$PWD/.dev/state" XDG_CACHE_HOME="$PWD/.dev/cache" cargo run -q -p qgreetd
 
 # nix

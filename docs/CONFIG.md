@@ -36,7 +36,7 @@ The supervisor watches the config directory (inotify, 300 ms debounce). All keys
 | `mode` | `"random"` \| `"sequential"` \| `"fixed"` | `"random"` | random = shuffle bag, never repeats before all played **[owner]** |
 | `fixedFile` | string or null | `null` | used when `mode` is `fixed`; relative paths resolve inside the first source |
 | `playback` | int >= 0 | `1` | times each video plays in a row before advancing; `0` = loop forever **[owner]** |
-| `volume` | int 0-100 or null | `null` | system volume set at launch; `null` = never touch the volume or the mute state (audio is then simply enabled) **[call: default null so a default install cannot surprise anyone; the NixOS example sets 30]** |
+| `volume` | int 0-100 or null | `null` | system volume set at launch; `null` = never touch the volume or the mute state (audio is then simply enabled) **[call: default null so a default install cannot surprise anyone; the NixOS example sets 20]** |
 | `unmuteOnStart` | bool | `true` | unmute the sink when `volume` is applied |
 | `audio` | bool | `true` | `false` = mpv uses the null audio output |
 | `hwdec` | string | `"auto-safe"` | mpv hwdec value (`auto-safe`, `vaapi`, `no`, ...) |
@@ -68,7 +68,7 @@ titles are cut at 40 % of the output width with a single `…` at a UTF-8 cluste
   "videoDirectory": ["~/qSets/qGreet", "/mnt/media/loops"],
   "mode": "random",
   "playback": 2,
-  "volume": 30
+  "volume": 20
 }
 ```
 
