@@ -338,6 +338,102 @@ fn a_renderer_that_closes_the_socket_is_restarted_as_a_crash() {
     assert!(harness.wait_exit(Duration::from_secs(3)).success());
 }
 
+#[test]
+fn an_aborting_renderer_is_restarted() {
+    // Failure matrix: "renderer segfaults / aborts". SIGABRT must take the same
+    // restart path as any crash, never hang the supervisor.
+    let mut harness = Harness::new();
+    harness.add_videos(&["a.mkv"]);
+    harness.write_config(base(&harness));
+    harness.modes = "abort;normal".into();
+    harness.spawn();
+
+    harness.wait_for_fake(Duration::from_secs(5), |event| event["event"] == "abort");
+    harness.wait_for_fake(Duration::from_secs(10), |event| {
+        event["event"] == "spawn" && event["run"] == 1
+    });
+    // The restarted renderer gets the next serial (the aborted run consumed the
+    // first), so just require that it reaches a play.
+    harness.wait_for_fake(Duration::from_secs(10), |event| {
+        event["event"] == "play" && event["run"] == 1
+    });
+
+    harness.signal_term();
+    assert!(harness.wait_exit(Duration::from_secs(3)).success());
+}
+
+#[test]
+fn sigint_sends_quit_and_exits_zero() {
+    let mut harness = Harness::new();
+    harness.add_videos(&["a.mkv"]);
+    harness.write_config(base(&harness));
+    harness.spawn();
+    harness.wait_for_play(1, Duration::from_secs(5));
+
+    let started = Instant::now();
+    harness.signal_int();
+    let status = harness.wait_exit(Duration::from_secs(3));
+    assert!(status.success(), "SIGINT must exit 0");
+    assert!(
+        started.elapsed() <= Duration::from_millis(1500),
+        "shutdown took {:?}",
+        started.elapsed()
+    );
+    harness.wait_for_fake(Duration::from_secs(2), |event| event["event"] == "quit");
+}
+
+#[test]
+fn unwritable_history_warns_once_and_still_fails_open() {
+    // Failure matrix: "history unwritable -> in-memory only, one warning".
+    let mut harness = Harness::new();
+    harness.add_videos(&["a.mkv"]);
+    harness.write_config(base(&harness));
+    // A path that cannot be created: the greeter must warn and continue.
+    harness.env("XDG_STATE_HOME", "/proc/qgreet-nope");
+    harness.modes = "unlock".into();
+    harness.spawn();
+
+    harness.wait_for_play(1, Duration::from_secs(5));
+    let status = harness.wait_exit(Duration::from_secs(5));
+    assert!(
+        status.success(),
+        "an unwritable history must still fail open"
+    );
+    harness.wait_for_log(
+        "history is unwritable; continuing in memory",
+        Duration::from_secs(3),
+    );
+}
+
+#[test]
+fn mpv_init_failure_keeps_the_gradient_and_still_unlocks() {
+    // Failure matrix: mpv fails to init. The renderer reports `Failed` with
+    // serial 0, keeps the gradient + card, and the greeter stays unlockable.
+    let mut harness = Harness::new();
+    harness.add_videos(&["a.mkv", "b.mkv"]);
+    harness.write_config(base(&harness));
+    harness.modes = "init-failed,unlock".into();
+    harness.spawn();
+
+    harness.wait_for_fake(Duration::from_secs(5), |event| {
+        event["event"] == "init-failed"
+    });
+    harness.wait_for_fake(Duration::from_secs(5), |event| {
+        event["event"] == "first-frame"
+    });
+    harness.wait_for_log(
+        "mpv init failure; keeping the gradient",
+        Duration::from_secs(5),
+    );
+
+    let status = harness.wait_exit(Duration::from_secs(6));
+    assert!(
+        status.success(),
+        "an mpv init failure must stay unlockable and fail open (exit 0)"
+    );
+    harness.wait_for_fake(Duration::from_secs(2), |event| event["event"] == "unlocked");
+}
+
 fn parse_field(line: &str, field: &str) -> Option<u64> {
     let start = line.find(field)?;
     let rest = &line[start + field.len()..];

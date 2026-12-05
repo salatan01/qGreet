@@ -82,6 +82,13 @@ fn main() {
     );
     log(&json!({"event": "hello"}));
 
+    if mode.abort {
+        // Failure matrix: the renderer segfaults/aborts. SIGABRT is the exact
+        // signal a real segfault becomes under a panic=abort build.
+        log(&json!({"event": "abort"}));
+        std::process::abort();
+    }
+
     if mode.hang {
         log(&json!({"event": "hang"}));
         sleep_forever();
@@ -212,6 +219,8 @@ struct Mode {
     unlock: bool,
     no_first_frame: bool,
     close_socket: bool,
+    init_failed: bool,
+    abort: bool,
 }
 
 impl Mode {
@@ -241,6 +250,8 @@ impl Mode {
                 "unlock" => mode.unlock = true,
                 "no-first-frame" => mode.no_first_frame = true,
                 "close-socket" => mode.close_socket = true,
+                "init-failed" => mode.init_failed = true,
+                "abort" => mode.abort = true,
                 other => {
                     if let Some(value) = other.strip_prefix("crash-after=") {
                         mode.crash_after = value
@@ -268,6 +279,18 @@ fn handle(
     match message {
         SupervisorMsg::Config { ui } => {
             log(&json!({"event": "config", "ui": ui}));
+            // Failure matrix: mpv fails to init. The real renderer reports it as
+            // `Failed { serial: 0 }` and keeps the gradient + card on screen.
+            if mode.init_failed && !*first_frame {
+                send(
+                    writer,
+                    &RendererMsg::Failed {
+                        serial: 0,
+                        reason: "fake mpv init failure".into(),
+                    },
+                );
+                log(&json!({"event": "init-failed"}));
+            }
             if !mode.no_first_frame && !*first_frame {
                 *first_frame = true;
                 send(writer, &RendererMsg::FirstFrame);

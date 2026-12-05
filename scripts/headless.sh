@@ -25,6 +25,7 @@ outputs=1
 size="1280x720"
 scale=""
 gpu=0
+kill_after=""
 
 usage() {
   sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
@@ -39,6 +40,7 @@ while [ $# -gt 0 ]; do
     --size) size="$2"; shift 2 ;;
     --scale) scale="$2"; shift 2 ;;
     --gpu) gpu=1; shift 1 ;;
+    --kill-after) kill_after="$2"; shift 2 ;;   # tests: make the compositor die under the command
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
     *) break ;;
@@ -149,6 +151,13 @@ EOF
     exit 2
     ;;
 esac
+
+if [ -n "$kill_after" ]; then
+  # Failure-matrix "compositor goes away": kill the compositor after N seconds so
+  # the command observes a dead connection. The subshell only signals; cleanup
+  # still owns the wait.
+  ( sleep "$kill_after"; kill "$cpid" 2>/dev/null || true ) &
+fi
 
 if [ -n "$shot" ]; then
   mkdir -p "$(dirname "$shot")"

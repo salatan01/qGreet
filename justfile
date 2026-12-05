@@ -80,6 +80,12 @@ scale-check: fixtures
 volume-check:
     cargo build -q -p qgreetd -p qgreet-fake-render
     tests/volume-check.sh
+# failure matrix rows that need a real compositor: no layer-shell -> exit 10 and
+# supervisor exit 0, compositor goes away -> exit 0, no input device -> exit 0
+# (headless compositors, software GL)
+failure-matrix:
+    cargo build -q -p qgreetd -p qgreet-render
+    tests/failure-matrix.sh
 # run the whole thing (supervisor + renderer) windowed on the CURRENT desktop, volume untouched
 dev: fixtures
     cargo run -q -p qgreetd -- --windowed

@@ -2928,6 +2928,26 @@ mod tests {
     }
 
     #[test]
+    fn fail_open_exits_are_clean_and_only_unsupportable_ones_skip_retry() {
+        // Failure-matrix rows: unlock, SIGTERM/quit, the supervisor going away,
+        // the compositor going away and no-input must all leave the desktop
+        // usable (exit 0). Only a missing layer-shell/EGL or a protocol mismatch
+        // may stop the supervisor retrying (exit 10).
+        for exit in [
+            Exit::Unlocked,
+            Exit::Quit,
+            Exit::SupervisorGone,
+            Exit::CompositorGone,
+            Exit::NoInput,
+        ] {
+            assert_eq!(exit.code(), exit::CLEAN, "{exit:?} must exit 0");
+        }
+        for exit in [Exit::NoLayerShell, Exit::NoEgl, Exit::ProtocolMismatch] {
+            assert_eq!(exit.code(), exit::NO_RETRY, "{exit:?} must be no-retry");
+        }
+    }
+
+    #[test]
     fn a_transient_draw_failure_asks_for_a_restart() {
         // A draw that fails on a live surface is a lost GL context, not "the
         // compositor is gone". Exit 0 would end the greeter with no desktop

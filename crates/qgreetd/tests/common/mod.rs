@@ -269,6 +269,11 @@ impl Harness {
         nix_kill(pid, 15);
     }
 
+    pub fn signal_int(&self) {
+        let pid = self.supervisor_pid();
+        nix_kill(pid, 2);
+    }
+
     pub fn wait_exit(&mut self, timeout: Duration) -> ExitStatus {
         if let Some(status) = self.status {
             return status;
@@ -424,7 +429,8 @@ pub fn wait_gone(pid: u32, timeout: Duration) -> bool {
 }
 
 fn nix_kill(pid: u32, signal: i32) {
-    // SIGTERM/SIGKILL only; the test harness never targets anything else.
+    // SIGINT(2)/SIGTERM(15)/SIGKILL(9) only; the test harness never targets
+    // anything else.
     let status = Command::new("kill")
         .arg(format!("-{signal}"))
         .arg(pid.to_string())
