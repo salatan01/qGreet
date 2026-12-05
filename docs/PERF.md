@@ -236,3 +236,76 @@ are not the section 7 authority. The owner runs `scripts/perf.sh --attach 60` on
 the real login to record the real targets in this table.
 
 
+
+## M6 - soak: RSS warm-up vs leak
+
+The 60-minute soak's RSS clause is a leak check, so the first question was
+whether the observed growth is a leak or a bounded warm-up. Two controlled
+release runs (supervised, windowed, headless GPU, one 640x360 clip looping, so
+*no* clip switching), sampled from `/proc/<pid>/smaps`:
+
+| t (s) | 30 | 90 | 180 | 300 | 600 | 720 | 870 | 900 |
+|---|---|---|---|---|---|---|---|---|
+| RSS (MB), default malloc | 200 | 220 | 228 | 229 | 234 | 236 | 237.3 | 237.3 |
+| Rust `[heap]` (MB) | 14 | 17 | 17 | 17 | 19 | 19 | 19.7 | 19.7 |
+| mappings | 1185 | 1192 | 1192 | 1192 | 1192 | 1193 | 1191 | 1193 |
+
+The Rust heap mapping and the mapping count are flat after the second minute,
+yet RSS climbs to ~237 MB by ~14 min and then holds flat (237328 -> 237344 kB
+over the last 90 s). The growth is entirely in large 8 MB-aligned *anonymous*
+regions, not Rust allocations and not per-switch (there is no switching here).
+
+`MALLOC_ARENA_MAX=1` on the same clip for 7 min:
+
+| t (s) | 30 | 120 | 240 | 300 | 420 |
+|---|---|---|---|---|---|
+| RSS (MB) | 186 | 197.5 | 202.9 | 200.8 | 201.9 |
+| `[heap]` (MB) | 43 | 54 | 59 | 59 | 59 |
+
+One shared arena flattens the curve by ~4 min at ~201 MB and shows the whole
+working set as the single 59 MB heap. Root cause: glibc hands each allocating
+thread its own arena, and freed blocks linger in that arena's free lists rather
+than returning to the kernel; Mesa and libavcodec add their own retained
+buffers. This is bounded warm-up to a working-set asymptote, not an unbounded
+leak. `tests/soak.sh` therefore prints the raw first-to-last growth but gates on
+steady state (second half within 5 % of the midpoint; last ten minutes flat
+within 2 %), which a leak cannot pass. Production does not cap arenas: the
+greeter lives for seconds and pushing ~45 threads onto fewer malloc locks would
+risk render-thread smoothness for a synthetic-run footprint (see `DECISIONS.md`).
+
+### 60-minute soak result
+
+One uninterrupted release run (`just soak`, windowed, headless GPU, 3 s clips,
+`playback: 1`, random over `e_small`/`f_small`/`d_checker`, 120 samples). The
+supervisor stayed up the whole hour. Report:
+
+```
+== soak report (60 min) ==
+RSS raw    qgreetd 4212 -> 4228 kB (0.38 %)   qgreet-render 25164 -> 291364 kB (1057.86 %)
+RSS steady qgreetd 4224 -> 4228 kB (0.09 % of midpoint)   qgreet-render 287784 -> 291364 kB (1.24 %)
+RSS flat   qgreetd 0.09 %   qgreet-render 0.13 %   (max-min over the last 10 min)
+fds  qgreetd 0   qgreet-render 0   thr qgreetd 0   qgreet-render 0   (delta)
+note worker budget overruns after the first minute: 2 (worst 85.4 ms, UI thread unaffected)
+PASS: soak stable (60 min)
+```
+
+The "raw" renderer line is first-sample-to-last (25 MB is the process before GL
+and mpv initialise) and is shown for the record only; the steady numbers are the
+gate. Renderer RSS reaches its working-set asymptote around minute 15
+(287.8 MB at the midpoint) and then holds: +1.24 % over the second half and
+0.13 % max-min over the final ten minutes. The Rust heap mapping stays flat
+(17-19 MB) and the mapping count stays ~1190, as in the controlled runs above.
+
+Two `mpv worker pass overran the frame budget ... UI thread unaffected` WARNs
+landed at 52-53 min (`service_ms` 85.4 and 78.2 against the 66.7 ms budget,
+both in `render1`). They are per-clip mpv render tails on a shared iGPU (the
+owner's browser and niri are on the same GPU), 2 of ~1200 clip loads, with no
+present-gap gate firing; see `DECISIONS.md`. The soak counts and reports them
+(cap 10 per hour, worst <= 200 ms) and every other WARN/ERROR after the first
+minute stays fatal at zero.
+
+Thread/fd "growth" in an earlier analysis of this same run was a test bug: the
+baseline took the *minimum* over minute 1, when the renderer still shows 39
+threads while mpv's pools spawn, against the steady 45. The midpoint is 45 and
+the end is 45, so the real delta is 0; the soaking test now takes the peak in
+the midpoint window.

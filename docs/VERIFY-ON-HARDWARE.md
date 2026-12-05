@@ -767,6 +767,20 @@ the headless rig is not representative.
    Expect no output (both exited with code 0). If either survives, paste its
    `systemctl --user status qgreet` output and the last journal lines.
 
+6. **Section 7 targets on the real login** (`[U]`; the perf box). The agent's `scripts/perf.sh`
+   numbers are informational (shared GPU); the real-session sample is the authority. With the
+   greeter up (before unlocking), run:
+
+   ```
+   just build
+   scripts/perf.sh --attach 60 2>&1 | tee /tmp/qgreet-m6-perf.log
+   cat /tmp/qgreet-m6-perf.log
+   ```
+
+   Paste the CPU/RSS and frame-pacing summary, then record it in the `docs/PERF.md` section 7
+   table. Optional soak on the real unit is **not** required: it lives for seconds and the
+   headless 60-minute soak is the stability evidence.
+
 
 ## Pending [U] at the M6 checkpoint
 
@@ -784,6 +798,8 @@ top to bottom; each section has the exact copy-pasteable commands.
       `wpctl get-volume @DEFAULT_AUDIO_SINK@` (expect `Volume: 0.20`).
 - [ ] M6 §5 **Zero resident memory after unlock** — `pgrep -a qgreet` and
       `pgrep -a qgreet-render` print nothing after an unlock.
+- [ ] M6 §6 **Section 7 targets on the real login** — paste the `scripts/perf.sh --attach 60`
+      summary and record it in `docs/PERF.md`.
 - [ ] Per-stage GPU §1 **Zero-copy interop** — no `Failed to create texture`, real `hwdec`.
 - [ ] Per-stage GPU §2 **UI off vs UI on** — the card does not change the video's look.
 - [ ] Per-stage GPU §3 **Sharpness/smoothness next to plain `mpv`**.

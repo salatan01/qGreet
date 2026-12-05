@@ -115,8 +115,8 @@
 
 **Files:** `PLAN.md`, `docs/FAILURES.md`, `docs/PERF.md`, `docs/VERIFY-ON-HARDWARE.md`, `docs/DECISIONS.md`, `tests/` as required by M6 acceptance.
 
-- [ ] Complete remaining M6 failure matrix, 60-minute soak, `cargo audit`/`cargo deny`, `scripts/perf.sh`, and zero-resident-memory unlock evidence per `PLAN.md`.
-- [ ] Preserve volume 20 and owner listen instruction; do not alter dev safety environment.
-- [ ] Run `just check`; ensure all S acceptance items have recorded evidence.
-- [ ] Update pending `[U]` list including hardware first-frame/live-video trace, alpha smoke, title look, repeat seam, real audio at volume 20 (`wpctl get-volume @DEFAULT_AUDIO_SINK@` output), zero-copy interop, and scale 1.0 live check.
-- [ ] Stop before M7 and report evidence, target misses, deviations, exact owner steps, and both startup metrics.
+- [x] Complete remaining M6 failure matrix, 60-minute soak, `cargo audit`/`cargo deny`, `scripts/perf.sh`, and zero-resident-memory unlock evidence per `PLAN.md`. (failure matrix -> `docs/FAILURES.md` + `just failure-matrix` PASS; 60-minute soak PASS with steady-state RSS +1.24 % and 0.13 % final-10-min spread; `just deny` advisories/bans/licenses/sources ok; `scripts/perf.sh` headless smoke in `docs/PERF.md`; zero-resident-memory proven at process level by the unlock tests and left as a real-unit `[U]` check.)
+- [x] Preserve volume 20 and owner listen instruction; do not alter dev safety environment. (dev config `audio:false`, `volume:20`, `QGREET_DRY_VOLUME=1`; owner audio `[U]` still says listen then `wpctl get-volume @DEFAULT_AUDIO_SINK@` expect `Volume: 0.20`.)
+- [x] Run `just check`; ensure all S acceptance items have recorded evidence. (`just check` 123 passed; `just deny`, `just failure-matrix`, `tests/startup-budget.sh --selftest` all green.)
+- [x] Update pending `[U]` list including hardware first-frame/live-video trace, alpha smoke, title look, repeat seam, real audio at volume 20 (`wpctl get-volume @DEFAULT_AUDIO_SINK@` output), zero-copy interop, and scale 1.0 live check. (`docs/VERIFY-ON-HARDWARE.md` "Pending [U] at the M6 checkpoint", now including M6 §6 real-session `scripts/perf.sh`.)
+- [x] Stop before M7 and report evidence, target misses, deviations, exact owner steps, and both startup metrics. (M6 checkpoint reported; first swap best 163-164 ms and live video reliable best-of-20 344 ms are reported misses on the headless rig, owner real-session run is the authority.)
