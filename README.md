@@ -14,7 +14,10 @@ sets up tty1 autologin into `niri-session`, and defines the systemd user unit th
 
 ```nix
 {
-  inputs.qgreet.url = "github:<you>/qGreet";
+  inputs.qgreet = {
+    url = "github:salatan01/qgreet";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
 
   # in your configuration:
   services.qgreet = {
@@ -28,6 +31,9 @@ sets up tty1 autologin into `niri-session`, and defines the systemd user unit th
   programs.niri.enable = true;             # required (asserted)
 }
 ```
+
+`inputs.nixpkgs.follows = "nixpkgs"` builds qGreet against your system's nixpkgs instead of
+a second copy; `flake.lock` pins the exact revision.
 
 The greeter runs as a systemd **user** service (`qgreet.service`, `Type=notify`), started
 as soon as niri is up.

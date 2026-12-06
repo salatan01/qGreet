@@ -857,16 +857,19 @@ greeter is built against *your* nixpkgs `nixos-26.05` instead of dragging in a s
 ```nix
 # /home/superkat01/superNiri/flake.nix  (inside `inputs`)
 qgreet = {
-  url = "git+file:///home/superkat01/Projects/qGreet?ref=refs/tags/v0.3.0";
+  url = "github:salatan01/qgreet";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 ```
 
-Use `git+file://` (not `path:`) so the git fetcher honours `.gitignore` and does **not**
-copy this repo's multi-GB `target/` into the store. `?ref=refs/tags/v0.3.0` pins the signed
-release tag; drop it (`git+file:///home/superkat01/Projects/qGreet`) to follow the working
-tree/`master`. Your `flake.nix` already forwards the whole input set to the modules
-(`specialArgs = { inherit inputs unstable old; }`), so no `specialArgs` change is needed.
+The repo is public, so the plain `github:` input works with no token and no local path (the
+git fetcher honours `.gitignore`, so it does not drag this repo's multi-GB `target/` in).
+Like `qlock`/`qlex`, `inputs.nixpkgs.follows = "nixpkgs"` builds qGreet against *your*
+nixpkgs, and `nix flake lock` records the exact revision in `flake.lock` so the input is
+pinned (a bare branch URL does not float between rebuilds). To pin by hand instead, use a
+revision: `url = "github:salatan01/qgreet/<rev>";`. Your `flake.nix` already forwards the
+whole input set to the modules (`specialArgs = { inherit inputs unstable old; }`), so no
+`specialArgs` change is needed.
 
 **2. Add `modules/qgreet.nix`** (same style as `modules/qlock.nix`) and import it from
 `modules/default.nix`:
@@ -930,20 +933,6 @@ so `systemctl --user daemon-reload` is what makes your user manager see it. A re
 not start the unit — it is `WantedBy=niri.service`, so it starts on your next niri login,
 or you start it by hand in Step 1.
 
-*If evaluation fails with* `fatal: detected dubious ownership in repository at
-'/home/superkat01/Projects/qGreet'`, the rebuild is evaluating the `git+file://` input as
-**root** for a repo owned by you. Either let root read it once and retry:
-
-```
-sudo git config --global --add safe.directory /home/superkat01/Projects/qGreet
-```
-
-or keep the evaluation as your own user and only activate with sudo:
-
-```
-nixos-rebuild test --flake ~/superNiri#nixos --no-reexec
-```
-
 **5. Undo it** (any time before Step 3): a reboot returns to the previous generation, or
 `sudo nixos-rebuild switch --rollback`. `nixos-rebuild test` does not touch the boot
 loader, so nothing needs re-signing here (see the Lanzaboote note in Step 3).
@@ -979,6 +968,11 @@ skipped; you build `x86_64-linux`.) Evaluating the module on your rev also confi
 facts above: with `autologin.enable = false`, `services.getty.autologinUser` stays unset and
 `/etc/profile` contains no `niri-session` line, while `qgreet.service` is
 `wantedBy`/`requisite = [ "niri.service" ]`.
+
+Re-verified through the **public input**: `nix build github:salatan01/qgreet
+--override-input nixpkgs github:NixOS/nixpkgs/1d060086d60cb76a40cf37109f979d88a5bd6396`
+builds the **identical** store path (`/nix/store/mmb202z2gk8zfq4wjf9mdk6d12xlnb5l-qgreet-0.3.0`),
+so the fetched remote source and the locally tested tree agree.
 
 ### Step 1 — manual start inside your running niri session
 
