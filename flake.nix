@@ -94,9 +94,59 @@
 
       nixosModules.default = import ./nix/module.nix self;
 
-      checks = forAll (system: {
-        package = self.packages.${system}.default;
-      });
+      checks = forAll (system:
+        let
+          pkgs = pkgsFor system;
+          # ExecStart must resolve for `systemd-analyze verify`, so the module gets a
+          # stub package and the stub is an input of the check (mounted in the sandbox).
+          stubPackage = pkgs.writeShellScriptBin "qgreetd" "exit 0";
+          nixos = nixpkgs.lib.nixosSystem {
+            inherit system;
+            modules = [
+              self.nixosModules.default
+              {
+                services.qgreet = {
+                  enable = true;
+                  autologin.user = "tester";
+                  package = stubPackage;
+                };
+                users.users.tester.isNormalUser = true;
+                programs.niri.enable = true;
+              }
+            ];
+          };
+        in
+        {
+          package = self.packages.${system}.default;
+          # The module must evaluate, the generated user unit must carry the M7 keys,
+          # and systemd must accept it. (Full boot is the owner's [U] step.)
+          module = pkgs.runCommand "qgreet-module-check"
+            {
+              nativeBuildInputs = [ pkgs.systemd stubPackage ];
+              qgreetUnit = pkgs.writeText "qgreet.service" nixos.config.systemd.user.units."qgreet.service".text;
+            } ''
+            mkdir -p units
+            cp "$qgreetUnit" units/qgreet.service
+
+            # The generated unit must carry the M7 launch contract.
+            grep -q 'Requisite=niri.service'     units/qgreet.service
+            grep -q 'After=niri.service'         units/qgreet.service
+            grep -q 'WantedBy=niri.service'      units/qgreet.service
+            grep -q 'Type=notify'                units/qgreet.service
+            grep -q 'RestartPreventExitStatus=0' units/qgreet.service
+
+            # systemd must accept the unit. `--user` keeps the temporary manager's
+            # runtime directory writable ($XDG_RUNTIME_DIR) instead of /run/systemd,
+            # which is read-only in the sandbox; `--recursive-errors=no` ignores the
+            # dependencies (niri/pipewire/wireplumber are not real user units here),
+            # so only the qgreet unit itself is judged.
+            export XDG_RUNTIME_DIR="$PWD/rt"
+            mkdir -p "$XDG_RUNTIME_DIR"
+            systemd-analyze --user verify --recursive-errors=no --man=no units/qgreet.service
+            echo "qgreet.service: verified by systemd-analyze"
+            touch $out
+          '';
+        });
 
       formatter = forAll (system: (pkgsFor system).nixpkgs-fmt);
     };
