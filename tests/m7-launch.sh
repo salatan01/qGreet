@@ -18,7 +18,8 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 runtime_dir="/run/user/$(id -u)/systemd/user"
 sleep_bin="$(command -v sleep)"
-units=(qgreet-probe-ready qgreet-probe-exit0 qgreet-probe-crash qgreet-probe-unlock)
+work=$(mktemp -d)
+units=(qgreet-probe-ready qgreet-probe-main qgreet-probe-exit0 qgreet-probe-crash qgreet-probe-unlock)
 
 cleanup() {
   for u in "${units[@]}"; do
@@ -30,12 +31,13 @@ cleanup() {
   rm -rf "${runtime_dir:?}/niri-tx.service" "${runtime_dir:?}/qgreet-tx.service" \
          "${runtime_dir:?}/niri-tx.service.wants" 2>/dev/null || true
   systemctl --user daemon-reload >/dev/null 2>&1 || true
+  rm -rf "$work"
 }
 trap cleanup EXIT
 
 run() { # run <unit> <args...>  (args end with the command to exec)
   local unit="$1"; shift
-  timeout 20 systemd-run --user --service-type=notify --property=NotifyAccess=all \
+  timeout 20 systemd-run --user --service-type=notify \
     --property=Restart=on-failure --property=RestartPreventExitStatus=0 \
     --property=RestartSec=0.3 --property=StartLimitIntervalSec=60 --property=StartLimitBurst=3 \
     --unit="$unit" "$@" 2>&1
@@ -44,8 +46,12 @@ run() { # run <unit> <args...>  (args end with the command to exec)
 echo "== Type=notify / READY / restart =="
 
 # 1. A blocking start waits for READY=1, and returns as soon as it is sent.
+# NotifyAccess=all on purpose: this probe notifies from a child (`systemd-notify`),
+# which the shipped `main` rejects. Probe 1b proves the shipped setting with the
+# real supervisor.
 start=$(date +%s.%N)
-run qgreet-probe-ready bash -c 'sleep 3; systemd-notify --ready; sleep 60' >/dev/null
+run qgreet-probe-ready --property=NotifyAccess=all \
+  bash -c 'sleep 3; systemd-notify --ready; sleep 60' >/dev/null
 end=$(date +%s.%N)
 el=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
 [ "$(systemctl --user is-active qgreet-probe-ready)" = active ] || fail "probe-ready not active"
@@ -53,12 +59,53 @@ awk -v e="$el" 'BEGIN{exit !(e>=2.5 && e<=6)}' \
   || fail "blocking start returned at ${el}s, not at READY (~3s)"
 echo "  ready:  blocking start returned at ${el}s (process lives 60s) -> it waited for READY"
 
+# 1b. The shipped `NotifyAccess=main` accepts the supervisor's own READY=1.
+# qgreetd notifies from the main process; a renderer that never presents a frame
+# makes it take the 5 s fallback, which is exactly the boot path for a broken GPU.
+qgreetd_bin=""
+for c in target/debug/qgreetd result/bin/qgreetd; do
+  [ -x "$c" ] && { qgreetd_bin="$c"; break; }
+done
+if [ -n "$qgreetd_bin" ]; then
+  mkdir -p "$work/main/videos" "$work/main/state" "$work/main/cache"
+  printf '#!/bin/sh\nsleep 60\n' >"$work/main/render"
+  chmod +x "$work/main/render"
+  printf '{"videoDirectory":["%s"],"mode":"random","playback":0,"volume":null,"audio":false}\n' \
+    "$work/main/videos" >"$work/main/config.json"
+  start=$(date +%s.%N)
+  main_rc=0
+  run qgreet-probe-main --property=NotifyAccess=main --property=TimeoutStartSec=30 \
+    -E HOME="$work/main" -E XDG_STATE_HOME="$work/main/state" \
+    -E XDG_CACHE_HOME="$work/main/cache" -E QGREET_DRY_VOLUME=1 -E RUST_LOG=qgreetd=info \
+    "$qgreetd_bin" --render "$work/main/render" --config "$work/main/config.json" \
+    >/dev/null || main_rc=$?
+  end=$(date +%s.%N)
+  el=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
+  [ "$main_rc" = 0 ] || fail "the real supervisor did not become ready with NotifyAccess=main (rc=$main_rc)"
+  [ "$(systemctl --user is-active qgreet-probe-main)" = active ] || fail "probe-main not active"
+  awk -v e="$el" 'BEGIN{exit !(e>=4 && e<=12)}' \
+    || fail "ready arrived at ${el}s, not at the 5 s no-first-frame fallback"
+  systemctl --user stop qgreet-probe-main >/dev/null 2>&1 || true
+  sleep 0.6
+  [ "$(systemctl --user show -p Result --value qgreet-probe-main)" = success ] \
+    || fail "stopping the supervisor did not end in success"
+  echo "  main:   shipped NotifyAccess=main accepted the real supervisor's READY at ${el}s"
+else
+  echo "  main:   SKIP (no built qgreetd; run 'just check' or 'nix build')"
+fi
+
 # 2. Dying before READY returns promptly (no deadlock); exit 0 is not restarted.
 run qgreet-probe-exit0 bash -c 'sleep 1; exit 0' >/dev/null || true
 sleep 2
 n=$(systemctl --user show -p NRestarts --value qgreet-probe-exit0 2>/dev/null || echo 0)
+result=$(systemctl --user show -p Result --value qgreet-probe-exit0 2>/dev/null || echo "")
+main_status=$(systemctl --user show -p ExecMainStatus --value qgreet-probe-exit0 2>/dev/null || echo "")
+state=$(systemctl --user is-active qgreet-probe-exit0 2>/dev/null || true)
 [ "${n:-0}" = 0 ] || fail "exit 0 before READY was restarted ($n times)"
-echo "  exit0:  start returned, NRestarts=0 (RestartPreventExitStatus=0 holds)"
+[ "$result" = protocol ] || fail "exit 0 before READY Result=$result, not protocol"
+[ "$main_status" = 0 ] || fail "exit 0 before READY ExecMainStatus=$main_status, not 0"
+[ "$state" = failed ] || fail "exit 0 before READY state=$state, not failed"
+echo "  exit0:  pre-READY exit is failed/protocol, status=0, NRestarts=0 (no restart)"
 
 # 3. A crash (non-zero) is restarted, then bounded by the start limit (fail open).
 # StartLimitBurst=3: after the burst the unit must stop retrying, not loop forever.
@@ -74,7 +121,9 @@ awk -v n="$n" 'BEGIN{exit !(n<=3)}' || fail "crash restarted $n times, past Star
 echo "  crash:  restarted ${n} times, then start-limit-hit (bounded, does not loop forever)"
 
 # 4. READY then clean exit 0 (the unlock path) ends inactive/success with no restart.
-run qgreet-probe-unlock bash -c 'sleep 0.5; systemd-notify --ready; sleep 1; exit 0' >/dev/null
+# A child notifier again, so this probe needs NotifyAccess=all (see probe 1).
+run qgreet-probe-unlock --property=NotifyAccess=all \
+  bash -c 'sleep 0.5; systemd-notify --ready; sleep 1; exit 0' >/dev/null
 sleep 1.5
 [ "$(systemctl --user is-active qgreet-probe-unlock)" = inactive ] || fail "unlock did not end inactive"
 [ "$(systemctl --user show -p Result --value qgreet-probe-unlock)" = success ] || fail "unlock result != success"
@@ -110,7 +159,7 @@ systemctl --user daemon-reload
 # 5. A manual start while niri is inactive must fail, and must NOT pull niri in
 #    (otherwise it would start a second compositor).
 start_rc=0
-# pipefail is set, so $? is systemctl's status even through `tail -1`.
+# With pipefail, `$?` is the pipeline status (systemctl's, since tail succeeds).
 systemctl --user start qgreet-tx.service 2>&1 | tail -1 || start_rc=$?
 [ "$start_rc" != 0 ] || fail "manual start with niri inactive reported success"
 [ "$(systemctl --user is-active qgreet-tx.service 2>&1)" != active ] \

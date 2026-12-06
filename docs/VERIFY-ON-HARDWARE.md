@@ -926,10 +926,12 @@ A headless NixOS test VM cannot run this boot: niri needs a DRM device and the t
 none (the same reason the M0 layer-shell rig uses nested niri rather than headless weston),
 so `niri.service` never comes up and the test would hang until `wait_for_unit` timed out.
 The substitute evidence is `checks.module` (module evaluation + `systemd-analyze verify` on
-the generated unit) and `tests/m7-launch.sh` (`just launch-check`), which drives the real
+the generated unit), `tests/m7-launch.sh` (`just launch-check`), which drives the real
 systemd user manager with transient units and proves the blocking-start/READY contract, the
-fail-open restart policy and the `Requisite` behaviour. The full boot remains this `[U]`
-step.
+fail-open restart policy and the `Requisite` behaviour, and `tests/autologin-loop.sh`
+(`just autologin-check`), which renders the real `/etc/profile` and proves the tty1 hook
+execs `niri-session -l` exactly once across niri-session's login-shell re-exec. The full
+boot remains this `[U]` step.
 
 
 ## Pending [U] at the M7 checkpoint

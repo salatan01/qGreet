@@ -143,7 +143,11 @@ launch-check:
     tests/m7-launch.sh
 # M7: the documented recovery recipe clears a stuck greeter (decoy processes)
 recovery-check:
+    tests/recovery-safety.sh
     tests/recovery.sh
+# M7: tty1 autologin -> niri-session is safe across its login-shell re-exec
+autologin-check:
+    tests/autologin-loop.sh
 
 # nix
 nix-check:

@@ -31,9 +31,11 @@ on NixOS (no display manager, no password, no authentication).
 ### Performance
 
 The startup critical path presents one clean solid dark frame first, primes the first video
-before the supervisor's `play` and shapes the card text off the render thread. Section 7
-targets (first frame <= 150 ms, first video <= 300 ms) are measured on the owner's hardware in
-`docs/PERF.md`.
+before the supervisor's `play` and shapes the card text off the render thread. The section 7
+targets (first frame <= 150 ms, first video <= 300 ms) were measured on the headless rig in
+`docs/PERF.md`; the first-frame target measured 163–164 ms and the first-video target was not
+reliably demonstrated there. The owner's hardware measurement is still pending
+(`docs/VERIFY-ON-HARDWARE.md`, M7 and the `[U]` list).
 
 ### Still to verify on the owner's machine
 

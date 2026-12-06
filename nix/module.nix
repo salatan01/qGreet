@@ -64,9 +64,13 @@ in
 
     # tty1 autologin -> niri-session (no display manager anywhere)
     services.getty.autologinUser = lib.mkIf cfg.autologin.enable cfg.autologin.user;
+    # Direct tty1 login into niri. niri-session re-execs the login shell before
+    # starting the compositor; its `-l` argument tells that shell to skip another
+    # re-exec, so this profile hook is not called recursively.
     environment.loginShellInit = lib.mkIf cfg.autologin.enable ''
-      if [ "$USER" = "${cfg.autologin.user}" ] && [ "$(tty)" = "/dev/tty1" ] && [ -z "$WAYLAND_DISPLAY" ]; then
-        exec niri-session
+      if [ "$USER" = "${cfg.autologin.user}" ] && [ "$(tty)" = "/dev/tty1" ] \
+         && [ -z "$WAYLAND_DISPLAY" ]; then
+        exec niri-session -l
       fi
     '';
 

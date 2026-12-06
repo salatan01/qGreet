@@ -67,7 +67,7 @@ Start your bar/desktop after it, in `~/.config/niri/config.kdl`:
 spawn-at-startup "sh" "-c" "systemctl --user start qgreet.service; exec <your command>"
 
 layout {
-    background-color "#000000"     # match qGreet's first (black) frame; no green flash
+    background-color "#000000" // match qGreet's first (black) frame; no green flash
 }
 ```
 

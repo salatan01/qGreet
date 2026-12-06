@@ -291,12 +291,15 @@ Acceptance:
       are wrapped (`LD_LIBRARY_PATH`, `QGREET_RENDER`, `wpctl` on PATH)
       — evidence: `nix build .#default` (checks pass in the sandbox: qgreetd 9+18 tests);
       `result/bin` = `qgreetd qgreet-render` (fake renderer removed in `postInstall`);
-      `just nix-package-check` -> `PASS: package is present and wrapped (...)`.
+      `tests/package-check.sh result` -> `PASS` (including fake-render absence).
+
 - [x] [S] a NixOS VM test or `nixos-rebuild build-vm` configuration enables
       `services.qgreet` and evaluates; `systemd-analyze verify` on the generated user unit
       — evidence: `nix build .#checks.x86_64-linux.module` -> `qgreet.service: verified by
-      systemd-analyze`; the module evaluates in `nix flake check --no-build`. A NixOS VM
-      cannot boot niri (no DRM), so the substitute is recorded in `docs/DECISIONS.md`.
+      systemd-analyze`; the check also greps the rendered `/etc/profile` for `exec
+      niri-session -l`, and `just autologin-check` proves a single niri start across
+      `niri-session`'s login-shell re-exec. A NixOS VM cannot boot niri (no DRM), so the
+      substitute is recorded in `docs/DECISIONS.md`.
 - [ ] [U] on the owner's machine: autologin -> `niri-session` -> greeter appears first;
       swipe and Enter both unlock; unlock exits 0 and the unit does not restart; killing
       `qgreet-render` with `-SEGV` shows the greeter come back; killing it three times fast

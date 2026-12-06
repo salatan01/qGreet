@@ -124,9 +124,16 @@
             {
               nativeBuildInputs = [ pkgs.systemd stubPackage ];
               qgreetUnit = pkgs.writeText "qgreet.service" nixos.config.systemd.user.units."qgreet.service".text;
+              # The tty1 hook must use niri-session -l, so its login-shell re-exec
+              # does not re-source /etc/profile and loop back into the hook.
+              autologinProfile = pkgs.writeText "profile" nixos.config.environment.etc.profile.text;
             } ''
             mkdir -p units
             cp "$qgreetUnit" units/qgreet.service
+
+            # The tty1 login hook uses niri-session -l so its login-shell re-exec
+            # skips another shell round instead of recursively re-sourcing the hook.
+            grep -Eq 'exec niri-session -l' "$autologinProfile"
 
             # The generated unit must carry the M7 launch contract.
             grep -q 'Requisite=niri.service'      units/qgreet.service
@@ -136,6 +143,7 @@
             grep -q 'NotifyAccess=main'           units/qgreet.service
             grep -q 'Restart=on-failure'          units/qgreet.service
             grep -q 'RestartPreventExitStatus=0'  units/qgreet.service
+            grep -q 'StartLimitIntervalSec=60'    units/qgreet.service
             grep -q 'StartLimitBurst=3'           units/qgreet.service
             grep -q 'TimeoutStartSec=15s'         units/qgreet.service
             # Fail open: no dev-only variable may leak from the module either.

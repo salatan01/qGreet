@@ -8,6 +8,8 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 [ -x "$root/bin/qgreetd" ]        || fail "no $root/bin/qgreetd"
 [ -x "$root/bin/qgreet-render" ]  || fail "no $root/bin/qgreet-render"
+[ ! -e "$root/bin/qgreet-fake-render" ] \
+  || fail "test double qgreet-fake-render was shipped"
 
 # qgreetd must find its renderer and wpctl.
 grep -q 'QGREET_RENDER' "$root/bin/qgreetd"        || fail "qgreetd wrapper does not set QGREET_RENDER"

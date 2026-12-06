@@ -69,8 +69,10 @@ Named conditions and their defined lesser behaviour:
   matrix row 1; `tests/m7-launch.sh` proves the unit-level contract (a crash restarts,
   a clean exit 0 never does).
 - **Missing layer-shell / no EGL / protocol mismatch**: the renderer exits 10, the
-  supervisor exits 0, the unit ends `inactive` with `Result=success` and is **not**
-  restarted (`RestartPreventExitStatus=0`). Evidence: matrix row 4.
+  supervisor exits 0, the unit ends in a failed start (`is-active=failed`,
+  `Result=protocol`, `ExecMainStatus=0`) and is **not** restarted. The `protocol` result is
+  systemd's Type=notify bookkeeping for exiting before READY; the clean exit status still
+  prevents restart, and the desktop remains reachable. Evidence: matrix row 4.
 - **No video directory (missing, empty, or every file bad)**: gradient + card, still
   unlockable; the directory is re-scanned when it appears. Evidence: matrix row 7.
 

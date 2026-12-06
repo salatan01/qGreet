@@ -16,8 +16,10 @@ set -euo pipefail
 fail() { echo "FAIL: $*" >&2; exit 1; }
 tmp="$(mktemp -d)"
 cleanup() {
-  pkill -f 'qgreet-render' >/dev/null 2>&1 || true
-  pkill -f 'qgreetd' >/dev/null 2>&1 || true
+  # Never use the broad recovery recipe here: this trap also runs on SKIP/error
+  # paths, where it could kill the unrelated process that caused the skip.
+  kill "${d:-}" "${r:-}" 2>/dev/null || true
+  wait "${d:-}" "${r:-}" 2>/dev/null || true
   rm -rf "$tmp"
 }
 trap cleanup EXIT
