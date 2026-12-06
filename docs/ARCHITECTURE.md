@@ -147,8 +147,9 @@ blends the desktop through the soft shadow or a glass edge. The EGL config is ch
 framebuffer keeps alpha at the cleared 1.0 with a colour mask while blur/poster FBOs render
 with normal alpha writes.
 
-**First frame**: the first committed frame is `Frame::solid_dark()` (`wl/mod.rs`), a clear
-to `(0.0, 0.0, 0.0, 1.0)` — pure black `#000000` — drawn before the gradient and the video.
+**First frame**: the first committed frame is `Frame::solid_dark()` (defined in `gl/mod.rs`,
+selected at `wl/mod.rs`), a clear to `(0.0, 0.0, 0.0, 1.0)` — pure black `#000000` — drawn
+before the gradient and the video.
 It is what the compositor background must match so there is no visible change before the
 greeter appears (section 3b).
 

@@ -61,11 +61,17 @@ n=$(systemctl --user show -p NRestarts --value qgreet-probe-exit0 2>/dev/null ||
 echo "  exit0:  start returned, NRestarts=0 (RestartPreventExitStatus=0 holds)"
 
 # 3. A crash (non-zero) is restarted, then bounded by the start limit (fail open).
+# StartLimitBurst=3: after the burst the unit must stop retrying, not loop forever.
 run qgreet-probe-crash bash -c 'exit 101' >/dev/null || true
 sleep 3
 n=$(systemctl --user show -p NRestarts --value qgreet-probe-crash 2>/dev/null || echo 0)
+res=$(systemctl --user show -p Result --value qgreet-probe-crash 2>/dev/null || echo "")
 awk -v n="$n" 'BEGIN{exit !(n>=1)}' || fail "crash was not restarted (NRestarts=$n)"
-echo "  crash:  restarted ${n} times, then bounded (does not loop forever)"
+awk -v n="$n" 'BEGIN{exit !(n<=3)}' || fail "crash restarted $n times, past StartLimitBurst=3 (not bounded)"
+[ "$(systemctl --user is-active qgreet-probe-crash 2>&1)" != active ] \
+  || fail "crash loop still active after StartLimitBurst=3"
+[ "$res" = start-limit-hit ] || fail "crash loop ended with Result=${res:-?}, not start-limit-hit"
+echo "  crash:  restarted ${n} times, then start-limit-hit (bounded, does not loop forever)"
 
 # 4. READY then clean exit 0 (the unlock path) ends inactive/success with no restart.
 run qgreet-probe-unlock bash -c 'sleep 0.5; systemd-notify --ready; sleep 1; exit 0' >/dev/null
@@ -103,11 +109,15 @@ systemctl --user daemon-reload
 
 # 5. A manual start while niri is inactive must fail, and must NOT pull niri in
 #    (otherwise it would start a second compositor).
-systemctl --user start qgreet-tx.service 2>&1 | tail -1 || true
-sleep 0.4
+start_rc=0
+# pipefail is set, so $? is systemctl's status even through `tail -1`.
+systemctl --user start qgreet-tx.service 2>&1 | tail -1 || start_rc=$?
+[ "$start_rc" != 0 ] || fail "manual start with niri inactive reported success"
+[ "$(systemctl --user is-active qgreet-tx.service 2>&1)" != active ] \
+  || fail "qgreet-tx is active although niri is inactive"
 [ "$(systemctl --user is-active niri-tx.service 2>&1)" != active ] \
   || fail "manual start pulled niri in (would start a second compositor)"
-echo "  manual: start failed cleanly and niri stayed inactive"
+echo "  manual: start failed cleanly (rc=$start_rc), qgreet inactive, niri stayed inactive"
 
 # 6. A session-style start (niri WantedBy-pulls qgreet) succeeds; stopping niri stops qgreet.
 systemctl --user reset-failed niri-tx.service qgreet-tx.service >/dev/null 2>&1 || true

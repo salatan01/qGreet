@@ -129,11 +129,21 @@
             cp "$qgreetUnit" units/qgreet.service
 
             # The generated unit must carry the M7 launch contract.
-            grep -q 'Requisite=niri.service'     units/qgreet.service
-            grep -q 'After=niri.service'         units/qgreet.service
-            grep -q 'WantedBy=niri.service'      units/qgreet.service
-            grep -q 'Type=notify'                units/qgreet.service
-            grep -q 'RestartPreventExitStatus=0' units/qgreet.service
+            grep -q 'Requisite=niri.service'      units/qgreet.service
+            grep -q 'After=niri.service'          units/qgreet.service
+            grep -q 'WantedBy=niri.service'       units/qgreet.service
+            grep -q 'Type=notify'                 units/qgreet.service
+            grep -q 'NotifyAccess=main'           units/qgreet.service
+            grep -q 'Restart=on-failure'          units/qgreet.service
+            grep -q 'RestartPreventExitStatus=0'  units/qgreet.service
+            grep -q 'StartLimitBurst=3'           units/qgreet.service
+            grep -q 'TimeoutStartSec=15s'         units/qgreet.service
+            # Fail open: no dev-only variable may leak from the module either.
+            if grep -Eq 'QGREET_DRY_VOLUME|QGREET_WPCTL|QGREET_CONFIG|QGREET_WINDOWED|QGREET_FRAME_STATS|LIBGL_ALWAYS_SOFTWARE' \
+                 units/qgreet.service; then
+              echo "dev-only variables leaked into the generated qgreet.service" >&2
+              exit 1
+            fi
 
             # systemd must accept the unit. `--user` keeps the temporary manager's
             # runtime directory writable ($XDG_RUNTIME_DIR) instead of /run/systemd,
