@@ -922,11 +922,14 @@ first frame of audio plays at `Volume: 0.20` (see M6 §4 for the exact sink/stre
 
 ### What replaces a NixOS VM test
 
-The agent could not boot a headless NixOS VM with niri (no DRM in the test VM), so the
-substitute evidence is `checks.module` (module evaluation + `systemd-analyze verify` on the
-generated unit) and `tests/m7-launch.sh` (`just launch-check`), which drives the real systemd
-user manager with transient units and proves the blocking-start/READY contract, the fail-open
-restart policy and the `Requisite` behaviour. The full boot remains this `[U]` step.
+A headless NixOS test VM cannot run this boot: niri needs a DRM device and the test VM has
+none (the same reason the M0 layer-shell rig uses nested niri rather than headless weston),
+so `niri.service` never comes up and the test would hang until `wait_for_unit` timed out.
+The substitute evidence is `checks.module` (module evaluation + `systemd-analyze verify` on
+the generated unit) and `tests/m7-launch.sh` (`just launch-check`), which drives the real
+systemd user manager with transient units and proves the blocking-start/READY contract, the
+fail-open restart policy and the `Requisite` behaviour. The full boot remains this `[U]`
+step.
 
 
 ## Pending [U] at the M7 checkpoint
