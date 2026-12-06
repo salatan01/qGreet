@@ -19,7 +19,6 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 runtime_dir="/run/user/$(id -u)/systemd/user"
 sleep_bin="$(command -v sleep)"
 units=(qgreet-probe-ready qgreet-probe-exit0 qgreet-probe-crash qgreet-probe-unlock)
-req_units=(qgreet-tx.service niri-tx.service)
 
 cleanup() {
   for u in "${units[@]}"; do
