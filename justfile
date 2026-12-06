@@ -134,6 +134,17 @@ dev-overlay:
     @jq '. + {audio: false, volume: 20, maxLifetimeSec: 45}' dev/config.real.json > .dev/config.overlay.json
     timeout --signal=TERM --kill-after=2s 50s env QGREET_DRY_VOLUME=1 QGREET_CONFIG="$PWD/.dev/config.overlay.json" XDG_STATE_HOME="$PWD/.dev/state" XDG_CACHE_HOME="$PWD/.dev/cache" cargo run -q -p qgreetd
 
+# M7: the built package exists and its wrappers carry the right env
+nix-package-check:
+    nix build .#default
+    tests/package-check.sh result
+# M7: prove the Type=notify / Requisite launch contract with real user units
+launch-check:
+    tests/m7-launch.sh
+# M7: the documented recovery recipe clears a stuck greeter (decoy processes)
+recovery-check:
+    tests/recovery.sh
+
 # nix
 nix-check:
     nix flake check --no-build
