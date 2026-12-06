@@ -295,11 +295,16 @@ Acceptance:
       swipe and Enter both unlock; unlock exits 0 and the unit does not restart; killing
       `qgreet-render` with `-SEGV` shows the greeter come back; killing it three times fast
       lands on the desktop; volume equals the configured value at the first frame of audio
+      (steps: `docs/VERIFY-ON-HARDWARE.md` §M7 Step 3)
 - [ ] [U] confirm the real ordering of `niri.service`, `WAYLAND_DISPLAY` import and the unit;
       adjust `After=`/`WantedBy=` in `nix/module.nix` if the greeter starts late
+      (`docs/VERIFY-ON-HARDWARE.md` §M7 Step 3)
 - [ ] [U] after unlock, `pgrep -a qgreet` prints nothing, `systemctl --user status qgreet` shows inactive (dead) with status 0/SUCCESS, and `qgreet` memory is gone from `smem`/`ps` (no resident greeter, no restart)
+      (`docs/VERIFY-ON-HARDWARE.md` §M7 Steps 1 and 3)
 - [ ] [U] recovery path documented and tested: Ctrl+Alt+F2 -> login -> `systemctl --user
-      stop qgreet`
+      stop qgreet` (documented in `docs/FAILURES.md`; the `pkill` recipe is covered by
+      `tests/recovery.sh` / `just recovery-check`; the real console switch is the owner's,
+      `docs/VERIFY-ON-HARDWARE.md` §M7 Step 2)
 
 ## M8 - Release
 

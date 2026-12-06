@@ -818,10 +818,130 @@ rig are not representative.
    headless 60-minute soak is the stability evidence.
 
 
-## Pending [U] at the M6 checkpoint
+## M7 - packaging and real boot ([U])
+
+The design is settled (`docs/ARCHITECTURE.md` 3, 3a, 3b): tty1 autologin starts
+`niri-session`, `niri.service` pulls in the `Type=notify` user unit `qgreet.service`
+(`Requisite`/`After`), and the greeter must be the first thing on screen — before the
+wallpaper and before any `spawn-at-startup` program. The agent cannot run any of this: it
+needs the real tty1, the real NixOS rebuild and the real panel. Do the steps in order; each
+is separately reportable.
+
+### Step 1 — manual start inside your running niri session
+
+Do this first; it needs no rebuild and no autologin. In a terminal in your niri session:
+
+```
+systemctl --user start qgreet
+systemctl --user status qgreet | head -6
+```
+
+Look for:
+- The greeter covers every output (overlay), the cursor is hidden, and both **swipe up** and
+  **Enter** unlock.
+- `systemctl --user start` returns at the first frame (it blocks until `READY=1`), not only
+  when you unlock.
+- After unlocking: `systemctl --user is-active qgreet` prints `inactive` and
+  `pgrep -a qgreet` prints nothing.
+- Because the unit is `Requisite=niri.service`, a start from a tty **without** niri fails
+  immediately (intended) and never starts a second compositor.
+
+Paste back:
+
+```
+systemctl --user status qgreet | head -6
+systemctl --user is-active qgreet
+pgrep -a qgreet || echo "no greeter resident"
+journalctl --user -u qgreet -b -o short-monotonic | grep -E 'first frame presented|ready|renderer spawned|exit'
+```
+
+### Step 2 — the Noctalia (or other) startup wrapper
+
+The greeter must be ready before your bar/desktop starts. In `~/.config/niri/config.kdl`,
+replace the current `spawn-at-startup` line for Noctalia with:
+
+```kdl
+spawn-at-startup "sh" "-c" "systemctl --user start qgreet.service; exec <your current Noctalia command>"
+```
+
+`systemctl --user start` blocks until the greeter's `READY=1` (or until it fails / the 5 s
+fallback / `TimeoutStartSec=15s`), and the `;` means Noctalia starts in every case — the
+wrapper can never trap you without a desktop. Also set niri's background to match the first
+frame so there is no green flash (`docs/ARCHITECTURE.md` 3b):
+
+```kdl
+layout {
+    background-color "#000000"
+}
+```
+
+Restart niri. Paste back the two lines and:
+
+```
+journalctl --user -b -o short-monotonic -u qgreet -u niri | grep -E 'Started|READY|spawn'
+```
+
+### Step 3 — full tty1 autologin boot
+
+Only now enable the module. In `configuration.nix`:
+
+```nix
+{
+  services.qgreet = {
+    enable = true;
+    autologin.user = "<your user>";
+    settings = { videoDirectory = "~/qSets/qGreet"; volume = 20; };
+  };
+  programs.niri.enable = true;
+}
+```
+
+`nixos-rebuild switch` (or `boot`), then reboot. Paste back:
+
+```
+journalctl -b -o short-monotonic | grep -E 'niri.service|qgreet.service|reached target graphical'
+```
+
+Ordering check: `niri.service` starts, then `qgreet.service` (first frame), then Noctalia —
+in that order by the monotonic timestamps. **No green (`#003300`) flash** before the greeter;
+the first greeter frame is black. Then do the resident-memory and crash-recovery checks:
+
+```
+# after unlocking:
+pgrep -a qgreet || echo "no greeter resident"
+systemctl --user is-active qgreet                 # expect: inactive
+# crash recovery (the greeter must come back):
+systemctl --user restart qgreet
+pkill -SEGV -f qgreet-render                      # expect the greeter to reappear
+# three fast crashes must land on the desktop (fail open), not loop:
+for i in 1 2 3; do pkill -SEGV -f qgreet-render; sleep 0.3; done
+```
+
+Also confirm the volume path on this boot: with `"volume": 20` and `"audio": true`, the
+first frame of audio plays at `Volume: 0.20` (see M6 §4 for the exact sink/stream commands).
+
+### What replaces a NixOS VM test
+
+The agent could not boot a headless NixOS VM with niri (no DRM in the test VM), so the
+substitute evidence is `checks.module` (module evaluation + `systemd-analyze verify` on the
+generated unit) and `tests/m7-launch.sh` (`just launch-check`), which drives the real systemd
+user manager with transient units and proves the blocking-start/READY contract, the fail-open
+restart policy and the `Requisite` behaviour. The full boot remains this `[U]` step.
+
+
+## Pending [U] at the M7 checkpoint
 
 Everything the agent cannot run on the dev box, cross-referenced to its section above. Work
 top to bottom; each section has the exact copy-pasteable commands.
+
+- [ ] M7 §Step 1 **Manual start in your niri session** — start returns at the first frame,
+      swipe and Enter both unlock, `Requisite` fails cleanly without niri, nothing resident
+      after unlock.
+- [ ] M7 §Step 2 **Noctalia wrapper + black background** — niri starts the greeter first
+      (no green flash), then Noctalia; paste the two config lines and the ordering journal.
+- [ ] M7 §Step 3 **Full tty1 autologin boot** — greeter first, black first frame, unlock
+      exits 0 with no restart, crash recovery, three fast crashes land on the desktop, volume
+      20 % at the first audio frame.
 
 - [ ] M6 §1 **Hardware startup trace** — three runs, each reporting `first_frame_ms`
       (target <= 150) and `first_video_ms` (target <= 300) with the shared `t_ms` of every
