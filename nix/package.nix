@@ -21,12 +21,15 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [ pkg-config makeWrapper rustPlatform.bindgenHook ];
   buildInputs = deps.buildLibs;
 
-  # the test double is not shipped
-  cargoBuildFlags = [ "--workspace" "--exclude" "qgreet-fake-render" ];
+  # The qgreetd integration tests need the test double at check time, so the whole
+  # workspace is built; the double is removed from the output below (not shipped).
+  cargoBuildFlags = [ "--workspace" ];
   doCheck = true;
   cargoTestFlags = [ "--workspace" "--exclude" "qgreet-render" ];   # renderer needs a compositor; tested via scripts/headless.sh
 
   postInstall = ''
+    # the test double is not shipped
+    rm -f $out/bin/qgreet-fake-render
     # libva otherwise only looks in its compiled-in directory. NixOS puts the
     # host's VAAPI driver in /run/opengl-driver/lib/dri (the owner installs
     # intel-media-driver there); --set-default preserves an explicit override.

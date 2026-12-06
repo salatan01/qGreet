@@ -24,6 +24,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 static RUN: AtomicU32 = AtomicU32::new(0);
 
 fn main() {
+    // Descendant for the process-group test: `spawn_child` re-execs this same
+    // binary in this mode, so no `sleep` (or any other host binary) is needed.
+    // It must do nothing else and never touch the inherited IPC descriptor.
+    if std::env::var("QGREET_FAKE_CHILD_SLEEP").as_deref() == Ok("1") {
+        sleep_forever();
+    }
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let options = Options::parse(&args);
     let run = next_run();
@@ -385,7 +391,20 @@ fn send(writer: &mut UnixStream, message: &RendererMsg) {
 }
 
 fn spawn_child() {
-    match std::process::Command::new("sleep").arg("60").spawn() {
+    // Re-exec this same binary in sleep mode rather than spawning `sleep`: the
+    // integration tests run the child under a pinned PATH, and the Nix build
+    // sandbox has no `sleep`, so a host tool would make the test non-hermetic.
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            log(&json!({"event": "child-error", "error": error.to_string()}));
+            return;
+        }
+    };
+    match std::process::Command::new(exe)
+        .env("QGREET_FAKE_CHILD_SLEEP", "1")
+        .spawn()
+    {
         Ok(child) => {
             let child: Child = child;
             log(&json!({"event": "child", "pid": child.id()}));

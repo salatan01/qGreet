@@ -143,16 +143,20 @@ impl Harness {
     }
 
     /// A `wpctl` that actually stores the volume and reads it back.
+    ///
+    /// Pure POSIX `sh` on purpose: the child runs with a fixed `PATH` that has no
+    /// `cat`/`awk`/`tr`, and none of those exist in the Nix build sandbox, so the
+    /// fake must not shell out to them.
     pub fn install_working_wpctl(&self) {
         let state = self.dir.path().join("wpctl-state");
         let script = format!(
             "#!/bin/sh\n\
              echo invoked >> \"$QGREET_WPCTL_MARKER\"\n\
              case \"$1\" in\n\
-               set-volume) echo \"$5\" | tr -d '%' > '{state}' ;;\n\
+               set-volume) v=${{5%\\%}}; printf '%s\\n' \"$v\" > '{state}' ;;\n\
                set-mute) : ;;\n\
-               get-volume) v=$(cat '{state}' 2>/dev/null || echo 0);\n\
-                 awk \"BEGIN {{ printf \\\"Volume: %.2f\\\\n\\\", $v/100 }}\" ;;\n\
+               get-volume) v=0; [ -r '{state}' ] && read -r v < '{state}';\n\
+                 printf 'Volume: %d.%02d\\n' \"$((v/100))\" \"$((v%100))\" ;;\n\
              esac\n",
             state = state.display()
         );
