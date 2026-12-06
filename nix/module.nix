@@ -41,10 +41,20 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = [{
-      assertion = config.programs.niri.enable;
-      message = "services.qgreet needs programs.niri.enable = true (it is started by niri.service and the autologin execs niri-session).";
-    }];
+    assertions = [
+      {
+        assertion = config.programs.niri.enable;
+        message = "services.qgreet needs programs.niri.enable = true (it is started by niri.service and the autologin execs niri-session).";
+      }
+      {
+        assertion = !cfg.autologin.enable || cfg.autologin.user != "";
+        message = "services.qgreet.autologin.user must be set when autologin is enabled.";
+      }
+      {
+        assertion = !cfg.autologin.enable || (config.users.users ? ${cfg.autologin.user});
+        message = "services.qgreet.autologin.user must name a defined user.";
+      }
+    ];
 
     environment.systemPackages = [ cfg.package ];
 
@@ -65,6 +75,10 @@ in
     systemd.user.services.qgreet = {
       description = "qGreet greeter";
       wantedBy = [ "niri.service" ];
+      # Requisite (not Requires): a manual `systemctl --user start qgreet` while niri
+      # is inactive fails cleanly instead of pulling up a second compositor; in the
+      # normal session start niri pulls qgreet in the same transaction (verified).
+      requisite = [ "niri.service" ];
       after = [ "niri.service" "pipewire.service" "wireplumber.service" ];
       wants = [ "pipewire.service" "wireplumber.service" ];
       unitConfig = {
@@ -75,7 +89,11 @@ in
         Type = "notify";
         NotifyAccess = "main";
         ExecStart = "${cfg.package}/bin/qgreetd";
-        Restart = "on-failure";     # exit 0 (unlock / fail-open) is never restarted
+        Restart = "on-failure";         # a crash restarts; a clean exit does not
+        # A fail-open exit 0 happens before READY=1 (no video dir, no layer-shell).
+        # systemd treats that as a failed start, so without this key Restart=on-failure
+        # would restart a healthy fail-open greeter into the burst limit. Verified.
+        RestartPreventExitStatus = 0;
         RestartSec = "300ms";
         TimeoutStartSec = "15s";
         KillMode = "control-group";
