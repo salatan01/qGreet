@@ -830,9 +830,11 @@ is separately reportable.
 ### Step 0 — install the module without changing boot
 
 Do this before Step 1. It installs `qgreet.service` and the package but leaves tty1
-autologin **off**, so your login path and your niri setup are not changed yet.
+autologin **off**, so your login path and your niri setup are not changed yet. Written for
+**your** flake at `/home/superkat01/superNiri` (host `nixos`, nixpkgs `nixos-26.05`).
 
-Two facts from `nix/module.nix` this relies on:
+Two facts from `nix/module.nix` this relies on (both re-checked against your pinned nixpkgs
+revision — see "Verified against your channel" at the end of this step):
 
 - `services.qgreet.autologin.user` has **no default**; it is only *required* when
   `autologin.enable = true` (module assertion). With `autologin.enable = false`, both
@@ -848,79 +850,135 @@ from this flake (`self.packages.${system}.default`), and the renderer uses your 
 existing GPU drivers (the same dlopen'd EGL/Vulkan/VAAPI setup your niri session already
 uses).
 
-**1. Add the flake input.** `git+file://` uses the git fetcher, which honours `.gitignore`,
-so it does not drag this repo's `target/` build dir into the store the way a bare `path:`
-input would. `?ref=` pins the signed `v0.3.0` tag; `nixos-rebuild` records the exact
-revision in `flake.lock`.
+**1. Add the flake input** to `/home/superkat01/superNiri/flake.nix`, following your
+existing pattern (`qlock`, `qlex` and `parallex` all set `inputs.nixpkgs.follows`, so the
+greeter is built against *your* nixpkgs `nixos-26.05` instead of dragging in a second copy):
 
 ```nix
-# flake.nix (your NixOS config)
-{
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    qgreet.url = "git+file:///home/superkat01/Projects/qGreet?ref=refs/tags/v0.3.0";
-  };
-
-  outputs = { self, nixpkgs, qgreet, ... }: {
-    nixosConfigurations.<host> = nixpkgs.lib.nixosSystem {
-      system = "x86_64-linux";
-      specialArgs = { inherit qgreet; };
-      modules = [ ./configuration.nix ];
-    };
-  };
-}
+# /home/superkat01/superNiri/flake.nix  (inside `inputs`)
+qgreet = {
+  url = "git+file:///home/superkat01/Projects/qGreet?ref=refs/tags/v0.3.0";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
 ```
 
-To follow the working tree instead of the tag (e.g. while reviewing a branch), drop the
-`?ref=...`: `qgreet.url = "git+file:///home/superkat01/Projects/qGreet";`. Run
-`nix flake lock` (or `nix flake update qgreet`) after changing the URL so `flake.lock`
-records it. (If your config already forwards the whole input set to its modules, import
-`inputs.qgreet.nixosModules.default` instead of `qgreet.nixosModules.default`.)
+Use `git+file://` (not `path:`) so the git fetcher honours `.gitignore` and does **not**
+copy this repo's multi-GB `target/` into the store. `?ref=refs/tags/v0.3.0` pins the signed
+release tag; drop it (`git+file:///home/superkat01/Projects/qGreet`) to follow the working
+tree/`master`. Your `flake.nix` already forwards the whole input set to the modules
+(`specialArgs = { inherit inputs unstable old; }`), so no `specialArgs` change is needed.
 
-**2. Import the module and enable it without autologin.** `autologin.enable` defaults to
-`true`, so Step 0 must turn it off explicitly. In `configuration.nix`:
+**2. Add `modules/qgreet.nix`** (same style as `modules/qlock.nix`) and import it from
+`modules/default.nix`:
 
 ```nix
-{ config, pkgs, qgreet, ... }:
+# /home/superkat01/superNiri/modules/qgreet.nix
+# qGreet swipe-up greeter. Package + NixOS module follow the repo's explicit-flake-input
+# pattern (see qlock in ./qlock.nix): no global overlay, pinned via flake.lock.
+{ inputs, pkgs, ... }:
 {
-  imports = [ qgreet.nixosModules.default ];
+  imports = [ inputs.qgreet.nixosModules.default ];
 
   services.qgreet = {
     enable = true;
     autologin.enable = false;   # Step 0: install only; tty1/getty untouched
     # settings = { videoDirectory = "~/qSets/qGreet"; };  # optional system defaults
   };
-
-  programs.niri.enable = true;  # already true on this host (the module asserts it)
 }
 ```
 
-**3. Activate it without changing the boot default.**
+```nix
+# /home/superkat01/superNiri/modules/default.nix — add one line
+imports = [
+  ./core.nix
+  ./boot.nix
+  ./desktop.nix
+  ./kanata.nix
+  ./niri.nix
+  ./qlock.nix
+  ./qgreet.nix          # <-- new
+  ./packages.nix
+];
+```
+
+You do **not** touch `configuration.nix` (it already imports `./modules`), and
+`programs.niri.enable = true` already lives in `modules/niri.nix`, so the module assertion
+passes.
+
+**3. Lock it and stage the new file.** Flakes only see **git-tracked** files, so a new
+`modules/qgreet.nix` must be `git add`ed or the rebuild fails with "path … does not exist".
+Then record the new input in `flake.lock`:
 
 ```
-sudo nixos-rebuild test --flake .#<host>
+cd ~/superNiri
+git add modules/qgreet.nix flake.nix
+nix flake lock --update-input qgreet
+```
+
+**4. Activate it without changing the boot default.**
+
+```
+sudo nixos-rebuild test --flake ~/superNiri#nixos
 systemctl --user daemon-reload
 systemctl --user cat qgreet.service    # must print the unit (the Step 1 prerequisite)
 ```
 
 `nixos-rebuild test` builds and activates the new generation **now** but does not make it
-the boot default, so a reboot returns to your previous generation. It does **not** reload
+the boot default, so a reboot returns to the previous generation. It does **not** reload
 running *user* services: the new `qgreet.service` is a new file under `/etc/systemd/user`,
 so `systemctl --user daemon-reload` is what makes your user manager see it. A reload does
 not start the unit — it is `WantedBy=niri.service`, so it starts on your next niri login,
-or you start it by hand in Step 1. To undo: reboot (the previous generation is still the
-boot default), or `sudo nixos-rebuild switch --rollback`.
+or you start it by hand in Step 1.
+
+*If evaluation fails with* `fatal: detected dubious ownership in repository at
+'/home/superkat01/Projects/qGreet'`, the rebuild is evaluating the `git+file://` input as
+**root** for a repo owned by you. Either let root read it once and retry:
+
+```
+sudo git config --global --add safe.directory /home/superkat01/Projects/qGreet
+```
+
+or keep the evaluation as your own user and only activate with sudo:
+
+```
+nixos-rebuild test --flake ~/superNiri#nixos --no-reexec
+```
+
+**5. Undo it** (any time before Step 3): a reboot returns to the previous generation, or
+`sudo nixos-rebuild switch --rollback`. `nixos-rebuild test` does not touch the boot
+loader, so nothing needs re-signing here (see the Lanzaboote note in Step 3).
 
 **What happens at your next niri login, once Step 0 is active.** Because the unit is
 `WantedBy=niri.service`, the first time you log into niri after Step 0, `niri.service`
 pulls in `qgreet.service` and the greeter appears **automatically** — even though you have
-not done Step 2 yet. That is expected: Step 2 only changes *ordering* (greeter ready before
-your bar) and adds the black background; it does not gate the greeter. Unlock exactly as
-in your session: **swipe up** or press **Enter** (Space and Up also work). If it ever grabs
-the screen, the recovery path is `docs/FAILURES.md` §M7: **Ctrl+Alt+F2** to a text console,
-log in, `systemctl --user stop qgreet`; for a stray non-unit run,
-`pkill -f qgreet-render; pkill -f qgreetd`. Fail-open means a missing video folder, a
-broken config or a missing layer-shell still leaves the desktop reachable.
+not done Step 2 yet. That is expected: Step 2 only changes *ordering* and adds the black
+background; it does not gate the greeter. Unlock as in your session: **swipe up** or press
+**Enter** (Space and Up also work). If it ever grabs the screen, the recovery path is
+`docs/FAILURES.md` §M7: **Ctrl+Alt+F2** to a text console, log in, `systemctl --user stop
+qgreet`; for a stray non-unit run, `pkill -f qgreet-render; pkill -f qgreetd`. Fail-open
+means a missing video folder, a broken config or a missing layer-shell still leaves the
+desktop reachable.
+
+**Verified against your channel.** The flake was built and its checks run with nixpkgs
+overridden to your exact locked revision
+(`github:NixOS/nixpkgs/1d060086d60cb76a40cf37109f979d88a5bd6396`, `nixos-26.05`, 2026-11-03):
+
+```
+nix build .#default --override-input nixpkgs github:NixOS/nixpkgs/1d060086d60cb76a40cf37109f979d88a5bd6396
+nix flake check     --override-input nixpkgs github:NixOS/nixpkgs/1d060086d60cb76a40cf37109f979d88a5bd6396
+```
+
+Both succeed. The package builds **with its build-time test suite** (`doCheck`): the 18
+`qgreetd` integration tests plus `qgreet-core`/`qgreet-proto` pass. Toolchain: Rust
+**1.100.1** (stable, rust-overlay), libmpv **0.41.0**, ffmpeg **9.0.2** — all from your
+nixpkgs — and the `makeWrapper` RPATH/`LD_LIBRARY_PATH` +
+`LIBVA_DRIVERS_PATH=/run/opengl-driver/lib/dri` fixups resolved. `nix flake check` prints
+"all checks passed!" (its `module` check runs `systemd-analyze verify` on the generated
+`qgreet.service`). **No flake change is needed for your channel.** (`aarch64-linux` is
+skipped; you build `x86_64-linux`.) Evaluating the module on your rev also confirmed the two
+facts above: with `autologin.enable = false`, `services.getty.autologinUser` stays unset and
+`/etc/profile` contains no `niri-session` line, while `qgreet.service` is
+`wantedBy`/`requisite = [ "niri.service" ]`.
 
 ### Step 1 — manual start inside your running niri session
 
@@ -953,50 +1011,119 @@ pgrep -a qgreet || echo "no greeter resident"
 journalctl --user -u qgreet -b -o short-monotonic | grep -E 'first frame presented|ready|renderer spawned|exit'
 ```
 
-### Step 2 — the Noctalia (or other) startup wrapper
+### Step 2 — the startup-wrapper ordering (bar + wallpaper)
 
-The greeter must be ready before your bar/desktop starts. In `~/.config/niri/config.kdl`,
-replace the current `spawn-at-startup` line for Noctalia with:
+The greeter must be ready before anything that paints, or you get a flash: **all four**
+`spawn-at-startup` lines in your niri config (lines 13–18) — `noctalia` (bar),
+`stretchly`, `awww-daemon` and `qlexd` (the wallpaper daemons) — must wait for the
+greeter. The wallpaper daemons matter most: they would otherwise draw the wallpaper before
+the greeter appears.
+
+**Where to edit.** `~/.config/niri/config.kdl` is a read-only **store symlink** managed by
+Home Manager (`home/niri.nix`: `xdg.configFile."niri/config.kdl".source =
+./assets/niri-config.kdl`). Edit the source instead:
+
+```
+/home/superkat01/superNiri/home/assets/niri-config.kdl
+```
+
+(`noctalia.kdl` beside it is generated at runtime and stays writable — the relative
+`include "noctalia.kdl"` keeps resolving; only `config.kdl` is managed. The comment in
+`home/qlex.nix` calling `config.kdl` a "manual file" is **stale**.)
+
+**How it is applied.** Home Manager runs as a NixOS **module** in this config
+(`configuration.nix` imports `home-manager.nixosModules.home-manager`; the
+`home-manager-superkat01.service` system unit runs the activation). So the **same**
+`nixos-rebuild` that installs qGreet also rewrites `config.kdl` — there is no separate
+`home-manager switch`.
+
+**1. Wrap all four startup lines.** Replace lines 13–18 with one wrapper per line (`;`,
+not `&&`):
 
 ```kdl
-spawn-at-startup "sh" "-c" "systemctl --user start qgreet.service; exec <your current Noctalia command>"
+spawn-at-startup "sh" "-c" "systemctl --user start qgreet.service; exec noctalia"
+spawn-at-startup "sh" "-c" "systemctl --user start qgreet.service; exec stretchly"
+spawn-at-startup "sh" "-c" "systemctl --user start qgreet.service; exec awww-daemon"
+spawn-at-startup "sh" "-c" "systemctl --user start qgreet.service; exec qlexd"
 ```
 
 `systemctl --user start` blocks until the greeter's `READY=1` (or until it fails / the 5 s
-fallback / `TimeoutStartSec=15s`), and the `;` means Noctalia starts in every case — the
-wrapper can never trap you without a desktop. Also set niri's background to match the first
-frame so there is no green flash (`docs/ARCHITECTURE.md` 3b):
+no-first-frame fallback / `TimeoutStartSec=15s`), so the wrapped program starts only after
+the greeter is up. The `;` means the program starts in **every** case — the wrapper can
+never trap you without a desktop.
+
+**2. Add the black background** inside the existing `layout {` block (line 77), so niri's
+own background matches the greeter's first frame and there is no green flash
+(`docs/ARCHITECTURE.md` 3b):
 
 ```kdl
 layout {
     background-color "#000000"
+    gaps 10
+    /* … existing keys unchanged … */
 }
 ```
 
-Restart niri. Paste back the two lines and:
+**3. Validate, stage, apply.** niri only reads its config at startup, so restart niri (log
+out and back in) after the rebuild:
+
+```
+cd ~/superNiri
+niri validate --config home/assets/niri-config.kdl   # needs a sibling noctalia.kdl — see home/niri.nix
+git add home/assets/niri-config.kdl
+sudo nixos-rebuild test --flake ~/superNiri#nixos
+# then restart niri (log out / back in) to load the new config.kdl
+```
+
+If ordering is still wrong after the rebuild, the Home Manager activation did not re-run;
+force it with `sudo systemctl restart home-manager-superkat01.service` (or reboot). Paste
+back the four wrapper lines and:
 
 ```
 journalctl --user -b -o short-monotonic -u qgreet -u niri | grep -E 'Started|READY|spawn'
 ```
 
+**Why four concurrent `systemctl --user start` calls are safe** (verified against the live
+user manager with transient units, the same technique as `tests/m7-launch.sh`): systemd
+coalesces them into **one** start job, so all four return together at `READY=1` (measured
+3.2 s) and the greeter's `ExecStart` runs once; niri's own `WantedBy` pull joins the same
+job. When the greeter fails open (exits 0 before READY: no video dir, no layer-shell), all
+four calls return promptly with a non-zero status (no hang), and the `; exec` wrapper ran
+its program in all four cases. So the desktop always comes up.
+
+**Undo.** Edit the source back (`git checkout -- home/assets/niri-config.kdl`) and rebuild,
+or `sudo nixos-rebuild switch --rollback` / reboot into the previous generation. You cannot
+hand-edit `~/.config/niri/config.kdl`: it is a store symlink.
+
 ### Step 3 — full tty1 autologin boot
 
-Only now turn autologin **on** (Step 0 already installed the module with it off). In
-`configuration.nix`, drop `autologin.enable = false;` and name the user:
+Only now turn autologin **on** (Step 0 already installed the module with it off). Edit
+`modules/qgreet.nix`: drop `autologin.enable = false;` and name the user:
 
 ```nix
-{
-  services.qgreet = {
-    enable = true;
-    autologin.user = "<your user>";     # autologin.enable defaults to true
-    settings = { videoDirectory = "~/qSets/qGreet"; volume = 20; };
-  };
-  programs.niri.enable = true;
-}
+# /home/superkat01/superNiri/modules/qgreet.nix
+services.qgreet = {
+  enable = true;
+  autologin.user = "superkat01";     # autologin.enable defaults to true
+  settings = { videoDirectory = "~/qSets/qGreet"; volume = 20; };
+};
 ```
 
 This step must survive a reboot, so use `switch`/`boot` (not `test`):
-`nixos-rebuild switch` (or `boot`), then reboot. Paste back:
+
+```
+cd ~/superNiri
+git add modules/qgreet.nix
+sudo nixos-rebuild switch --flake ~/superNiri#nixos    # or `boot` to defer to next boot
+```
+
+**Lanzaboote / Secure Boot.** `switch` and `boot` write and **re-sign** a new boot entry
+(your flake loads `lanzaboote.nixosModules.lanzaboote`), so your Secure Boot signing must
+work as usual. `nixos-rebuild test` (Steps 0–2) does **not** touch the boot loader, so
+nothing is re-signed until this step. To undo: pick the previous generation in the boot
+menu, or `sudo nixos-rebuild switch --rollback`.
+
+Then reboot. Paste back:
 
 ```
 journalctl -b -o short-monotonic | grep -E 'niri.service|qgreet.service|reached target graphical'
@@ -1039,14 +1166,17 @@ boot remains this `[U]` step.
 Everything the agent cannot run on the dev box, cross-referenced to its section above. Work
 top to bottom; each section has the exact copy-pasteable commands.
 
-- [ ] M7 §Step 0 **Install the module without changing boot** — `nixos-rebuild test`,
-      `systemctl --user daemon-reload`, then `systemctl --user cat qgreet.service` prints the
-      unit (the prerequisite for Steps 1–2, with tty1 autologin still off).
+- [ ] M7 §Step 0 **Install the module without changing boot** — add the `qgreet` input +
+      `modules/qgreet.nix`, `git add`, `nix flake lock --update-input qgreet`,
+      `nixos-rebuild test`, `systemctl --user daemon-reload`, then `systemctl --user cat
+      qgreet.service` prints the unit (the prerequisite for Steps 1–2, tty1 autologin off).
 - [ ] M7 §Step 1 **Manual start in your niri session** — start returns at the first frame,
       swipe and Enter both unlock, `Requisite` fails cleanly without niri, nothing resident
       after unlock.
-- [ ] M7 §Step 2 **Noctalia wrapper + black background** — niri starts the greeter first
-      (no green flash), then Noctalia; paste the two config lines and the ordering journal.
+- [ ] M7 §Step 2 **All four startup wrappers + black background** — edit
+      `home/assets/niri-config.kdl` (store-managed by Home Manager), wrap `noctalia`,
+      `stretchly`, `awww-daemon`, `qlexd`, add `background-color "#000000"`; niri starts the
+      greeter first (no green/wallpaper flash); paste the four lines and the ordering journal.
 - [ ] M7 §Step 3 **Full tty1 autologin boot** — greeter first, black first frame, unlock
       exits 0 with no restart, crash recovery, three fast crashes land on the desktop, volume
       20 % at the first audio frame.
