@@ -46,6 +46,34 @@ process behind.
   and the pending write.
 - The real unit (`[U]`): `docs/VERIFY-ON-HARDWARE.md` section M6 step 5.
 
+## M7 - recovery from a stuck greeter
+
+The recovery recipe (installed system, `[U]`) and the three named conditions the
+fail-open policy covers. `tests/recovery.sh` (`just recovery-check`) proves the
+`pkill` recipe against decoy processes; the real `Ctrl+Alt+F2` path is the owner's.
+
+1. **Software path, nothing stuck.** `Ctrl+Alt+F2` for a text console, log in, then
+   `systemctl --user stop qgreet` (stops the unit's cgroup and every child).
+2. **Installed equivalent of `just panic`** (a stray run that is not the unit):
+   `pkill -f qgreet-render; pkill -f qgreetd`.
+3. **The greeter is not on screen.** Repair or delete `~/.config/qgreet/config.json`
+   (or point `videoDirectory` at a folder that exists), then
+   `systemctl --user restart qgreet`.
+
+Named conditions and their defined lesser behaviour:
+
+- **Crash loop** (renderer or supervisor dies repeatedly): systemd restarts the
+  supervisor up to the burst limit (`StartLimitIntervalSec=60`, `StartLimitBurst=3`,
+  `nix/module.nix`), and `qgreetd` itself restarts a crashed renderer at most three
+  times in 60 s before exiting 0. Either way the desktop is reachable. Evidence:
+  matrix row 1; `tests/m7-launch.sh` proves the unit-level contract (a crash restarts,
+  a clean exit 0 never does).
+- **Missing layer-shell / no EGL / protocol mismatch**: the renderer exits 10, the
+  supervisor exits 0, the unit ends `inactive` with `Result=success` and is **not**
+  restarted (`RestartPreventExitStatus=0`). Evidence: matrix row 4.
+- **No video directory (missing, empty, or every file bad)**: gradient + card, still
+  unlockable; the directory is re-scanned when it appears. Evidence: matrix row 7.
+
 ## Scripted manual checks (`[U]`)
 
 These rows need the owner's machine or a real session. Each is also in
