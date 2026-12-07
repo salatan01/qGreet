@@ -1669,16 +1669,12 @@ impl State {
             .iter()
             .enumerate()
             .map(|(index, pane)| {
-                // Never attach a buffer before the compositor's initial
-                // configure: doing so is a protocol error that kills the
-                // connection (see `Pane::configured`). The configure handler
-                // draws the first frame itself.
-                let ready = pane.configured
-                    && pane_is_ready(
-                        pane.frame_ready,
-                        pane.callback_armed,
-                        now.saturating_duration_since(pane.last_present),
-                    );
+                let ready = pane_may_draw(
+                    pane.configured,
+                    pane.frame_ready,
+                    pane.callback_armed,
+                    now.saturating_duration_since(pane.last_present),
+                );
                 (pane.wl_surface().clone(), pane.size, index == 0, ready)
             })
             .collect();
@@ -2343,6 +2339,21 @@ fn first_exit(slot: &mut Option<Exit>, exit: Exit) -> bool {
     true
 }
 
+/// Whether a pane may draw now: it has been configured *and* its frame-callback
+/// gate is open. A pane that has not yet received the compositor's initial
+/// configure must never draw: attaching a buffer before the first configure
+/// (ack) is a protocol error that kills the connection, which is exactly what
+/// the late output / hotplug path used to do (see `Pane::configured`). The
+/// configure handler draws the first frame itself.
+fn pane_may_draw(
+    configured: bool,
+    frame_ready: bool,
+    callback_armed: bool,
+    since_present: Duration,
+) -> bool {
+    configured && pane_is_ready(frame_ready, callback_armed, since_present)
+}
+
 /// Whether a pane may draw now. A frame callback is the normal gate; without
 /// one in flight (or after a long stall) drawing is allowed so the card can
 /// appear and a stopped callback chain can be restarted.
@@ -2965,7 +2976,7 @@ delegate_dispatch2!(State);
 mod tests {
     use super::{
         Exit, ScaleMode, WARM_SLOT1_FLOOR, batch_exit, capability_counts, first_exit, ipc_reader,
-        pane_is_ready, selected_indices, slot1_due,
+        pane_is_ready, pane_may_draw, selected_indices, slot1_due,
     };
     use crate::ipc::Ipc;
     use qgreet_proto::{Monitors, PROTOCOL_VERSION, SupervisorMsg, exit};
@@ -3237,5 +3248,18 @@ mod tests {
             std::time::Duration::from_secs(1)
         ));
         assert!(pane_is_ready(false, false, std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn a_pane_never_draws_before_its_initial_configure() {
+        let zero = std::time::Duration::ZERO;
+        // The hotplug bug: a fresh pane has frame_ready=true and no armed
+        // callback, so pane_is_ready() alone says "draw". The configure gate
+        // must veto it until the compositor has configured the surface.
+        assert!(pane_is_ready(true, false, zero));
+        assert!(!pane_may_draw(false, true, false, zero));
+        // Once configured, the normal gate applies again.
+        assert!(pane_may_draw(true, true, false, zero));
+        assert!(!pane_may_draw(true, false, true, zero));
     }
 }
