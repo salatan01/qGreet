@@ -192,6 +192,12 @@ struct Pane {
     callback_armed: bool,
     /// The armed callback fired: this pane is due to draw on the next tick.
     frame_ready: bool,
+    /// The compositor has sent this surface's initial configure. A buffer must
+    /// not be attached before then: the layer-shell and xdg-shell protocols both
+    /// make attaching before the first configure (ack) a protocol error, and the
+    /// compositor closes the connection. `add_pane` creates the surface and
+    /// commits it empty to ask for the configure; the first real draw waits here.
+    configured: bool,
     /// The surface has committed at least one frame. Until it has, every draw
     /// is the clean solid dark swap: no gradient, media or UI.
     first_committed: bool,
@@ -366,6 +372,11 @@ impl Dispatch2<WpFractionalScaleV1, State> for FractionalScaleData {
 
 pub(crate) struct State {
     registry: RegistryState,
+    /// A clone of the live connection, kept only so the loop can ask it for a
+    /// protocol error. `calloop` owns the other clone in its Wayland source,
+    /// which swallows the error the wayland backend stores; polling this is the
+    /// only reliable way to notice a dead connection.
+    conn: Connection,
     outputs: OutputState,
     seats: SeatState,
     compositor: CompositorState,
@@ -690,6 +701,7 @@ impl Client {
 
         let mut state = State {
             registry: RegistryState::new(&globals),
+            conn: conn.clone(),
             outputs: OutputState::new(&globals, &qh),
             seats: SeatState::new(&globals, &qh),
             compositor,
@@ -924,10 +936,26 @@ impl Client {
             return exit::CLEAN;
         }
 
+        #[cfg(feature = "fault-injection")]
+        let mut protocol_error_fired = false;
         let code;
         loop {
             if let Some(exit) = state.exit.take() {
                 code = exit.code();
+                break;
+            }
+            // A protocol error kills the connection, but `calloop-wayland-source`
+            // swallows the error the wayland backend stores (its `flush_queue`
+            // only matches `WaylandError::Io`, and `dispatch_pending` ignores
+            // `dispatch_inner_queue`), so `dispatch` returns `Ok` and the loop
+            // would spin on the dead connection forever. Poll the connection and
+            // exit within one iteration (<= TICK) so the supervisor restarts us.
+            if let Some(error) = state.conn.protocol_error() {
+                tracing::error!(
+                    %error,
+                    "Wayland protocol error; the connection is dead, exiting so the supervisor restarts us"
+                );
+                code = Exit::RenderFailed.code();
                 break;
             }
             // Every frame and every event handler runs inside this catch: a
@@ -964,6 +992,12 @@ impl Client {
                 code = exit.code();
                 break;
             }
+            // Item 4: provoke a real protocol error once, on the first surface
+            // that exists, so the test can check the renderer exits fast.
+            #[cfg(feature = "fault-injection")]
+            if !protocol_error_fired && matches!(state.fault, Some(Fault::ProtocolError)) {
+                protocol_error_fired = state.inject_protocol_error();
+            }
         }
 
         // Stop mpv, then drop its render context with the share context
@@ -984,6 +1018,38 @@ impl Client {
 }
 
 impl State {
+    /// The compositor's initial configure arrived for `surface`: unlock the
+    /// first draw (`Pane::configured`). smithay-client-toolkit already acked the
+    /// configure before calling the handler.
+    fn mark_configured(&mut self, surface: &wl_surface::WlSurface) {
+        if let Some(pane) = self
+            .panes
+            .iter_mut()
+            .find(|pane| pane.wl_surface() == surface)
+        {
+            pane.configured = true;
+            tracing::debug!(first = !pane.first_committed, "surface configured");
+        }
+    }
+
+    /// Fault injection (item 4): send a request the server must reject, so the
+    /// renderer sees a real protocol error and must exit fast. Returns whether
+    /// the fault fired (it needs a committed surface to exist first).
+    #[cfg(feature = "fault-injection")]
+    fn inject_protocol_error(&mut self) -> bool {
+        let Some(pane) = self.panes.first() else {
+            return false;
+        };
+        // `wl_surface.set_buffer_scale` requires a positive scale; 0 is a real
+        // server-side protocol error on every compositor.
+        tracing::error!("injecting protocol-error fault: wl_surface.set_buffer_scale(0)");
+        pane.wl_surface().set_buffer_scale(0);
+        if let Err(error) = self.conn.flush() {
+            tracing::debug!(%error, "flush after the injected request");
+        }
+        true
+    }
+
     fn finish(&mut self, exit: Exit) {
         if !first_exit(&mut self.exit, exit) {
             return;
@@ -1603,15 +1669,16 @@ impl State {
             .iter()
             .enumerate()
             .map(|(index, pane)| {
-                // Draw when the compositor says the surface is ready. If the
-                // callback chain is idle (the first frame after a hidden card,
-                // or a compositor that stopped sending callbacks), draw anyway
-                // so the card can appear; the draw re-arms the chain.
-                let ready = pane_is_ready(
-                    pane.frame_ready,
-                    pane.callback_armed,
-                    now.saturating_duration_since(pane.last_present),
-                );
+                // Never attach a buffer before the compositor's initial
+                // configure: doing so is a protocol error that kills the
+                // connection (see `Pane::configured`). The configure handler
+                // draws the first frame itself.
+                let ready = pane.configured
+                    && pane_is_ready(
+                        pane.frame_ready,
+                        pane.callback_armed,
+                        now.saturating_duration_since(pane.last_present),
+                    );
                 (pane.wl_surface().clone(), pane.size, index == 0, ready)
             })
             .collect();
@@ -1797,6 +1864,7 @@ impl State {
             last_present: Instant::now(),
             callback_armed: false,
             frame_ready: true,
+            configured: false,
             first_committed: false,
         });
     }
@@ -2522,6 +2590,7 @@ impl LayerShellHandler for State {
     ) {
         let surface = layer.wl_surface().clone();
         let (width, height) = configure.new_size;
+        self.mark_configured(&surface);
         let frame = self.current_frame(Instant::now());
         let animation_now = self.animation_now();
         self.draw_pane(
@@ -2553,6 +2622,7 @@ impl WindowHandler for State {
         let surface = window.wl_surface().clone();
         let width = configure.new_size.0.map(std::num::NonZeroU32::get);
         let height = configure.new_size.1.map(std::num::NonZeroU32::get);
+        self.mark_configured(&surface);
         let frame = self.current_frame(Instant::now());
         let animation_now = self.animation_now();
         self.draw_pane(

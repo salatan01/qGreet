@@ -15,6 +15,9 @@ pub enum Fault {
     Abort,
     /// Announce a protocol version the supervisor must reject.
     BadHello,
+    /// Provoke a real server-side protocol error on the first pane, to check the
+    /// renderer notices a dead connection and exits fast (item 4).
+    ProtocolError,
 }
 
 #[cfg(not(feature = "fault-injection"))]
@@ -38,6 +41,8 @@ pub fn from_env() -> Option<Fault> {
         Some(Fault::Abort)
     } else if raw == "bad-hello" {
         Some(Fault::BadHello)
+    } else if raw == "protocol-error" {
+        Some(Fault::ProtocolError)
     } else if let Some(seconds) = raw.strip_prefix("crash-after:") {
         let seconds = seconds.strip_suffix('s').unwrap_or(seconds);
         seconds.parse::<u64>().ok().map(Fault::CrashAfterSeconds)
