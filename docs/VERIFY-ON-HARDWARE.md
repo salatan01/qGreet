@@ -1179,6 +1179,27 @@ window costs ~0 CPU and a flat ~60 MB, and once the output exists the GPU is use
 peak should be a few hundred MB at most (the dev rig measures ~225 MB with 1080p video on the
 Intel GPU) — not the previous ~1.1 G. Paste both lines back.
 
+### Step 4b — the late output must not silence the video
+
+Deferring mpv until an output exists (Step 4) meant the supervisor's `config` and its
+`audio { enabled: true }` gate — sent at t≈24 s, right after `volume verified by read-back` —
+arrived **before** mpv existed (t≈32 s) and were silently dropped. mpv was then born on
+`ao=null`, so the video played with **no sound** even though the volume was still applied at
+unlock. `State` now retains and re-applies both; the fix is proven in the rig
+(`just late-audio-check`). Confirm on the same cold boot as Step 4: **listen to the greeter**
+(the audio must be audible and ramp in over ~400 ms), then paste:
+
+```
+journalctl --user -b -u qgreet -o short-monotonic | grep -Ei 'audio|ao='
+```
+
+Expect, in time order: `audio enabled after volume read-back` (supervisor), then, after the
+output appears, `EGL created after the compositor had an output` / `mpv slot ready`, then
+`audio gate applied (400 ms ramp) enabled=true` **once**, and per-slot
+`slot audio state ... current_ao=pipewire audio_device=... aid=1 mute=false volume=<n>` lines
+from the first play on. A `current_ao=null` on the first play, or a gate count of 0, is the
+dropped-audio-message failure.
+
 ### What replaces a NixOS VM test
 
 A headless NixOS test VM cannot run this boot: niri needs a DRM device and the test VM has
@@ -1217,6 +1238,11 @@ top to bottom; each section has the exact copy-pasteable commands.
       llvmpipe) after the output appears, no `Protocol error`, `READY=1` at the first frame;
       paste `systemctl --user show qgreet -p MemoryPeak -p CPUUsageNSec` and the `Consumed`
       journal line.
+- [ ] M7 §Step 4b **Late output keeps the audio gate open** — on the same cold boot, listen
+      for the greeter's audio and paste `journalctl --user -b -u qgreet -o short-monotonic |
+      grep -Ei 'audio|ao='`: expect `audio gate applied (400 ms ramp) enabled=true` **once**
+      after the output appears and `slot audio state ... current_ao=pipewire` from the first
+      play (a `null` AO or gate count 0 is the silent-video bug).
 
 - [ ] M6 §1 **Hardware startup trace** — three runs, each reporting `first_frame_ms`
       (target <= 150) and `first_video_ms` (target <= 300) with the shared `t_ms` of every

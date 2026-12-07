@@ -34,6 +34,7 @@ Every row of the failure matrix in `docs/ARCHITECTURE.md` section 8 is covered b
 | 18 | no input device (no pointer/keyboard/touch) for 5 s | renderer exits 0 (fail open) | `tests/failure-matrix.sh` (real sway with `WLR_LIBINPUT_NO_DEVICES=1`: exit 0); `qgreet_render::wl::tests::a_capability_counts_only_when_its_handler_exists`, `fail_open_exits_are_clean_and_only_unsupportable_ones_skip_retry` (NoInput -> clean) |
 | 19 | exclusive keyboard grab not honoured | cannot be detected; M7 hardware test | `[U]` `docs/VERIFY-ON-HARDWARE.md` (overlay keyboard grab; escape is Ctrl+Alt+F2) |
 | 20 | compositor has no output when the greeter starts, or brings one up late | renderer defers EGL/mpv until an output exists (GPU, not llvmpipe), draws nothing before the initial configure, and exits fast on a dead connection; supervisor holds `READY=1` up to a bounded cap (25 s) then fails open | `tests/late-output.sh` (`just late-output-check`, real sway: zero outputs, add one late, and add/remove/add); `qgreetd::state::ready_waits_for_the_cap_when_the_renderer_reports_no_outputs`; `qgreet_render::wl::tests::a_pane_never_draws_before_its_initial_configure`; `tests/failure-matrix.sh` (protocol error -> exit 70 in ~1 s, no spin); `[U]` reboot check below |
+| 21 | audio gate arrives before the deferred mpv after a late output | the renderer retains the supervisor's `Config`/`Audio` messages and applies them when mpv is finally created; the first video can never be left silently on `ao=null` | `tests/late-audio.sh` (`just late-audio-check`, real sway + real PipeWire: zero outputs then one late, the gate must open once and produce a running mpv stream and a tone); `[U]` reboot/listen check below |
 
 ## Zero resident memory after unlock
 
@@ -110,6 +111,34 @@ still sent at the first frame, and the unit's `TimeoutStartSec` is 40 s
 add, plus an add/remove/add variant), the protocol-error row in `tests/failure-matrix.sh`,
 and the numbers in `docs/PERF.md` (M7).
 
+### M7 - the late output left the video silent (row 21)
+
+Deferring mpv until an output exists (defect 1 above) introduced a second, quieter
+regression: the greeter's video had **no sound** on every cold boot even though the system
+volume was applied. The owner's journal shows why. The supervisor sends its `config` and
+its `audio { enabled: true }` gate as soon as it can - at t=24.1 s, right after
+`volume verified by read-back`. The first `wl_output` does not arrive until t=32.1 s, so
+mpv is not created until t=32.5 s. `State` forwarded `Config`/`Audio` to `self.video` only
+`if let Some(video) = self.video.as_mut()`, so both messages were **silently dropped** while
+`video` was `None`. mpv was then born on `ao=null` with the gate closed
+(`audio_allowed = false`), and every play stayed on the null output. The volume was still
+applied at unlock because that runs entirely in the supervisor.
+
+`State` now retains `audio_allowed` (from `Config`) and `audio_gate` (the last
+`SupervisorMsg::Audio`) whenever they arrive, and `init_gl` applies both to the `Video` the
+moment it is created (allowed first, then the gate, so `set_audio_enabled` sees
+`audio_allowed == true`). The worker also logs an always-on INFO snapshot per slot at load,
+at every play and at the gate edge (`slot audio state ... current_ao=... audio_device=...
+aid=... mute=... volume=...`), so a silent slot is diagnosable from the journal alone.
+
+Evidence: `tests/late-audio.sh` (`just late-audio-check`) runs the real supervisor and
+renderer against headless sway with zero outputs, brings one up after 6 s, routes to a
+temporary PipeWire null sink and asserts the gate is applied exactly once, an mpv
+`Stream/Output/Audio` node runs, and the recorded 440 Hz tone is above the floor. On the
+pre-fix renderer the same test fails with `the audio gate was applied 0 times`. A/B from
+the rig: before, `audio gate received enabled=true` at t=28.3 s but `audio gate applied = 0`
+and no mpv stream; after, `audio gate applied = 1` and an mpv stream runs.
+
 ## Scripted manual checks (`[U]`)
 
 These rows need the owner's machine or a real session. Each is also in
@@ -147,3 +176,16 @@ journalctl --user -u qgreet -b --since '1 min ago' -o cat | grep -E 'poster'
 ```
 
 The greeter must start on the gradient/card with no error to the user.
+
+### Row 21 - late output keeps the audio gate open (silent video)
+
+```
+# reboot cold, listen for the greeter's audio, then paste the boot log:
+journalctl --user -b -u qgreet -o short-monotonic | grep -Ei 'audio|ao=|slot audio state'
+```
+
+Expect, in order: `audio enabled after volume read-back` (supervisor), then, when the
+output appears, `EGL created after the compositor had an output`, `mpv slot ready`, and
+`audio gate applied (400 ms ramp) enabled=true` **once**. The per-slot `slot audio state`
+lines must show `current_ao=pipewire` (not `null` and not `?`) from the first play on. If
+the gate count is 0 the audio messages arrived before mpv existed and were dropped.

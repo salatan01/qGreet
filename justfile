@@ -101,6 +101,12 @@ failure-matrix:
 late-output-check:
     cargo build -q -p qgreet-render
     tests/late-output.sh target/debug/qgreet-render
+# boot race + audio: with a late output the supervisor's config and audio gate
+# arrive before the deferred mpv exists; the renderer must still open the real
+# audio output. Zero outputs then one late, real PipeWire null sink, tone check.
+late-audio-check: fixtures
+    cargo build -q -p qgreetd -p qgreet-render
+    tests/late-audio.sh
 # 60-minute soak: windowed headless run with 3 s clips, playback 1; RSS growth
 # < 5 %, no fd/thread growth and no WARN/ERROR after the first minute.
 # `just soak 5` runs a 5-minute smoke.
