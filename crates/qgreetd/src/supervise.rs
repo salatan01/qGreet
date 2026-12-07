@@ -28,7 +28,22 @@ use std::time::{Duration, Instant};
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const READY_FALLBACK: Duration = Duration::from_secs(5);
+/// While the renderer reports no outputs (the compositor has not brought a
+/// monitor up yet, so the greeter genuinely has nothing to draw on), do not
+/// release `READY=1` after 5 s: the wrapper would start the desktop behind a
+/// greeter that is still waiting. Wait up to this bounded cap, then fail open.
+/// `QGREET_READY_NO_OUTPUTS_SEC` overrides it (tests).
+const READY_FALLBACK_NO_OUTPUTS: Duration = Duration::from_secs(25);
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
+
+/// Bounded wait before `READY=1` when `hello` reported no outputs.
+fn ready_no_outputs_fallback() -> Duration {
+    std::env::var("QGREET_READY_NO_OUTPUTS_SEC")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map_or(READY_FALLBACK_NO_OUTPUTS, Duration::from_secs)
+}
 
 fn monotonic_now_ns() -> u128 {
     let now = clock_gettime(ClockId::Monotonic);
@@ -117,6 +132,10 @@ struct Supervisor {
     child_spawned_at: Option<Instant>,
     ipc_closed_at: Option<Instant>,
     ready_sent: bool,
+    /// The renderer's `hello` reported no outputs: the compositor has none yet.
+    no_outputs_reported: bool,
+    /// Bounded wait before `READY=1` while no outputs were reported.
+    ready_no_outputs: Duration,
     failures: VecDeque<Instant>,
     failure_recorded: bool,
     restart_at: Option<Instant>,
@@ -165,6 +184,8 @@ impl Supervisor {
             child_spawned_at: None,
             ipc_closed_at: None,
             ready_sent: false,
+            no_outputs_reported: false,
+            ready_no_outputs: ready_no_outputs_fallback(),
             failures: VecDeque::new(),
             failure_recorded: false,
             restart_at: None,
@@ -381,6 +402,13 @@ impl Supervisor {
                 self.hello_seen = true;
                 self.hello_deadline = None;
                 self.last_heartbeat = Instant::now();
+                self.no_outputs_reported = outputs.is_empty();
+                if self.no_outputs_reported {
+                    tracing::warn!(
+                        cap_s = self.ready_no_outputs.as_secs(),
+                        "renderer reports no outputs yet; holding READY=1 until a frame or the cap"
+                    );
+                }
                 self.engine.on_hello();
                 self.maybe_enable_audio();
             }
@@ -503,8 +531,20 @@ impl Supervisor {
     }
 
     fn check_timers(&mut self) {
-        if !self.ready_sent && self.start.elapsed() >= READY_FALLBACK {
-            tracing::warn!("no first frame after 5 s; sending READY=1 anyway");
+        let ready_fallback = if self.no_outputs_reported {
+            self.ready_no_outputs
+        } else {
+            READY_FALLBACK
+        };
+        if !self.ready_sent && self.start.elapsed() >= ready_fallback {
+            if self.no_outputs_reported {
+                tracing::warn!(
+                    cap_s = ready_fallback.as_secs(),
+                    "no output after the wait; sending READY=1 anyway so the desktop can start"
+                );
+            } else {
+                tracing::warn!("no first frame after 5 s; sending READY=1 anyway");
+            }
             self.ready_sent = true;
             notify::ready();
         }

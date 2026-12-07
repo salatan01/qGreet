@@ -83,10 +83,14 @@ fn main() {
         &RendererMsg::Hello {
             protocol: qgreet_proto::PROTOCOL_VERSION,
             pid: std::process::id(),
-            outputs: vec!["FAKE-1".into()],
+            outputs: if mode.no_outputs {
+                Vec::new()
+            } else {
+                vec!["FAKE-1".into()]
+            },
         },
     );
-    log(&json!({"event": "hello"}));
+    log(&json!({"event": "hello", "noOutputs": mode.no_outputs}));
 
     if mode.abort {
         // Failure matrix: the renderer segfaults/aborts. SIGABRT is the exact
@@ -227,6 +231,9 @@ struct Mode {
     close_socket: bool,
     init_failed: bool,
     abort: bool,
+    /// `hello` reports no outputs (the compositor has none yet): exercises the
+    /// supervisor's extended READY wait.
+    no_outputs: bool,
 }
 
 impl Mode {
@@ -258,6 +265,7 @@ impl Mode {
                 "close-socket" => mode.close_socket = true,
                 "init-failed" => mode.init_failed = true,
                 "abort" => mode.abort = true,
+                "no-outputs" => mode.no_outputs = true,
                 other => {
                     if let Some(value) = other.strip_prefix("crash-after=") {
                         mode.crash_after = value

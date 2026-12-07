@@ -99,7 +99,10 @@ in
         # would restart a healthy fail-open greeter into the burst limit. Verified.
         RestartPreventExitStatus = 0;
         RestartSec = "300ms";
-        TimeoutStartSec = "15s";
+        # The supervisor withholds READY=1 for up to 25 s when the renderer
+        # reports no outputs yet (compositor still bringing a monitor up), so the
+        # unit start timeout must outlast that cap. 40 s > 25 s + slack.
+        TimeoutStartSec = "40s";
         KillMode = "control-group";
         Slice = "session.slice";
       };

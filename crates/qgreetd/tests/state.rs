@@ -6,7 +6,7 @@ mod common;
 use common::Harness;
 use serde_json::{Value, json};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SHORT: Duration = Duration::from_secs(8);
 
@@ -299,6 +299,49 @@ fn ready_is_sent_after_five_seconds_without_a_first_frame() {
     let ready = harness.wait_for_notify(Duration::from_secs(8));
     assert_eq!(ready.trim(), "READY=1");
     assert!(harness.contains_in_supervisor_log("no first frame after 5 s"));
+    assert!(
+        !harness
+            .fake_events()
+            .iter()
+            .any(|event| event["event"] == "first-frame"),
+        "the fake never sent firstFrame in this mode"
+    );
+
+    harness.signal_term();
+    assert!(harness.wait_exit(Duration::from_secs(3)).success());
+}
+
+#[test]
+fn ready_waits_for_the_cap_when_the_renderer_reports_no_outputs() {
+    let mut harness = Harness::new();
+    harness.add_videos(&["a.mkv"]);
+    harness.modes = "no-outputs,no-first-frame".into();
+    // Keep the test quick while still proving the 5 s fallback was skipped:
+    // the cap must be > READY_FALLBACK (5 s), which it is here (8 s).
+    harness.env("QGREET_READY_NO_OUTPUTS_SEC", "8");
+    harness.write_config(config(&harness.videos, 0));
+    harness.spawn();
+
+    let started = Instant::now();
+    let ready = harness.wait_for_notify(Duration::from_secs(16));
+    let elapsed = started.elapsed();
+    assert_eq!(ready.trim(), "READY=1");
+    assert!(
+        elapsed >= Duration::from_secs(7),
+        "READY was sent at {elapsed:?}, before the no-outputs cap (5 s fallback not skipped)"
+    );
+    assert!(
+        harness
+            .supervisor_log_text()
+            .contains("renderer reports no outputs yet"),
+        "the supervisor must log why it is holding READY"
+    );
+    assert!(
+        !harness
+            .supervisor_log_text()
+            .contains("no first frame after 5 s"),
+        "the 5 s fallback must not fire while no outputs were reported"
+    );
     assert!(
         !harness
             .fake_events()

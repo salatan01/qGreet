@@ -19,7 +19,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 runtime_dir="/run/user/$(id -u)/systemd/user"
 sleep_bin="$(command -v sleep)"
 work=$(mktemp -d)
-units=(qgreet-probe-ready qgreet-probe-main qgreet-probe-exit0 qgreet-probe-crash qgreet-probe-unlock)
+units=(qgreet-probe-ready qgreet-probe-main qgreet-probe-noout qgreet-probe-exit0 qgreet-probe-crash qgreet-probe-unlock)
 
 cleanup() {
   for u in "${units[@]}"; do
@@ -64,7 +64,9 @@ echo "  ready:  blocking start returned at ${el}s (process lives 60s) -> it wait
 # makes it take the 5 s fallback, which is exactly the boot path for a broken GPU.
 qgreetd_bin=""
 for c in target/debug/qgreetd result/bin/qgreetd; do
-  [ -x "$c" ] && { qgreetd_bin="$c"; break; }
+  # Absolute: systemd execs the supervisor with its own working directory, and
+  # the supervisor spawns the renderer relative to *its* cwd, not the repo.
+  [ -x "$c" ] && { qgreetd_bin="$(readlink -f "$c")"; break; }
 done
 if [ -n "$qgreetd_bin" ]; then
   mkdir -p "$work/main/videos" "$work/main/state" "$work/main/cache"
@@ -92,6 +94,38 @@ if [ -n "$qgreetd_bin" ]; then
   echo "  main:   shipped NotifyAccess=main accepted the real supervisor's READY at ${el}s"
 else
   echo "  main:   SKIP (no built qgreetd; run 'just check' or 'nix build')"
+fi
+
+# 1c. The renderer reports no outputs yet (a compositor still bringing a monitor
+# up). The supervisor must NOT release READY at the 5 s fallback; it waits for
+# the bounded no-outputs cap. The real boot path that shipped this bug.
+fake_render=""
+for c in target/debug/qgreet-fake-render result/bin/qgreet-fake-render; do
+  [ -x "$c" ] && { fake_render="$(readlink -f "$c")"; break; }
+done
+if [ -n "$qgreetd_bin" ] && [ -n "$fake_render" ]; then
+  mkdir -p "$work/noout/videos" "$work/noout/state" "$work/noout/cache"
+  printf '{"videoDirectory":["%s"],"mode":"random","playback":0,"volume":null,"audio":false}\n' \
+    "$work/noout/videos" >"$work/noout/config.json"
+  start=$(date +%s.%N)
+  noout_rc=0
+  run qgreet-probe-noout --property=NotifyAccess=main --property=TimeoutStartSec=30 \
+    -E HOME="$work/noout" -E XDG_STATE_HOME="$work/noout/state" \
+    -E XDG_CACHE_HOME="$work/noout/cache" -E QGREET_DRY_VOLUME=1 \
+    -E QGREET_FAKE_MODE="no-outputs,no-first-frame" -E QGREET_READY_NO_OUTPUTS_SEC=6 \
+    -E RUST_LOG=qgreetd=info \
+    "$qgreetd_bin" --render "$fake_render" --config "$work/noout/config.json" \
+    >/dev/null || noout_rc=$?
+  end=$(date +%s.%N)
+  el=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
+  [ "$noout_rc" = 0 ] || fail "the real supervisor did not become ready with no outputs (rc=$noout_rc)"
+  awk -v e="$el" 'BEGIN{exit !(e>=5.5 && e<=12)}' \
+    || fail "READY arrived at ${el}s; the no-outputs cap (6 s) was not honoured (5 s fallback fired?)"
+  systemctl --user stop qgreet-probe-noout >/dev/null 2>&1 || true
+  systemctl --user reset-failed qgreet-probe-noout >/dev/null 2>&1 || true
+  echo "  noout:  no-outputs hello held READY past 5 s to the ${el}s cap"
+else
+  echo "  noout:  SKIP (need built qgreetd and qgreet-fake-render)"
 fi
 
 # 2. Dying before READY returns promptly (no deadlock); exit 0 is not restarted.
