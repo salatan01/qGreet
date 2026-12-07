@@ -755,6 +755,8 @@ impl Worker {
     }
 
     fn prime(&mut self, path: String, loops: u32) {
+        let allowed = self.audio_allowed;
+        let muted = self.audio.is_muted();
         {
             let Some(slot) = self.slots.get_mut(0).and_then(Option::as_mut) else {
                 return;
@@ -781,6 +783,7 @@ impl Worker {
                 tracing::warn!(%error, %path, "mpv rejected the primed file");
                 slot.failed = true;
             }
+            log_audio_state(slot, 0, "load", allowed, muted);
         }
         // The primed slot is what the UI draws before the supervisor's `play`
         // arrives; its first frames must be published like any active video.
@@ -791,6 +794,8 @@ impl Worker {
     }
 
     fn play(&mut self, serial: u64, path: String, loops: u32, next: Option<String>) {
+        let allowed = self.audio_allowed;
+        let muted = self.audio.is_muted();
         // The supervisor's first `play` for a primed or end-of-file-advanced
         // file must not restart it. A slot that already advanced has serial 0
         // until this `play` adopts it.
@@ -892,6 +897,7 @@ impl Worker {
                 ignore_result(self.events.send(Event::Failed(serial, error.to_string())));
                 self.wakeup.notify();
             }
+            log_audio_state(slot, target, "load", allowed, muted);
         }
         let old_visible = self
             .active
@@ -916,6 +922,8 @@ impl Worker {
         let Some(index) = self.incoming.or(self.active) else {
             return;
         };
+        let allowed = self.audio_allowed;
+        let muted = self.audio.is_muted();
         let was_incoming = self.incoming == Some(index);
         let mut emit_started = false;
         let mut start_now = false;
@@ -955,6 +963,7 @@ impl Worker {
                     self.handover = true;
                 }
             }
+            log_audio_state(slot, index, "play", allowed, muted);
         }
         if let Some(reason) = failed {
             self.send(Event::Failed(serial, reason));
@@ -1848,7 +1857,11 @@ impl Worker {
     fn set_audio_enabled(&mut self, enabled: bool, now: Instant) {
         if enabled && self.audio_allowed && !self.dry_volume {
             self.set_ao(AUDIBLE_AO);
-            for slot in self.slots.iter_mut().flatten() {
+            let muted = self.audio.is_muted();
+            for (index, slot) in self.slots.iter_mut().enumerate() {
+                let Some(slot) = slot.as_mut() else {
+                    continue;
+                };
                 ignore_result(slot.mpv.set_property("audio", "auto".to_owned()));
                 set_mute(slot, false);
                 if let Err(error) = slot.mpv.command("ao-reload", &[]) {
@@ -1856,6 +1869,9 @@ impl Worker {
                     // no audio leaves mpv. Never swallow it.
                     tracing::warn!(%error, "mpv could not reload the audio output");
                 }
+                // The gate edge is where the real AO must open; snapshot what
+                // mpv actually did so a silently open gate is visible.
+                log_audio_state(slot, index, "gate", true, muted);
             }
         }
         self.audio.set_enabled(enabled, now);
@@ -1964,6 +1980,44 @@ fn set_slot_ao(slot: &mut Slot, driver: &'static str) {
     if let Err(error) = slot.mpv.set_property("ao", driver.to_owned()) {
         tracing::warn!(%error, driver, "mpv rejected the audio output driver");
     }
+}
+
+/// Read a string property, or `"?"` when mpv does not answer. Called only at
+/// load and per play (never on the render path), so the one-off core-lock read
+/// is acceptable.
+fn mpv_string(mpv: &Mpv, name: &str) -> String {
+    mpv.get_property::<String>(name)
+        .unwrap_or_else(|_| "?".to_owned())
+}
+
+/// An always-on INFO snapshot of one slot's audio state, taken at load and at
+/// every play. It records what the worker believes the gate is, the driver mpv
+/// actually opened, the device, the selected track and mute/volume, so a silent
+/// slot is diagnosable from the journal alone.
+fn log_audio_state(slot: &Slot, index: usize, context: &str, allowed: bool, muted: bool) {
+    let current_ao = mpv_string(slot.mpv, "current-ao");
+    let audio_device = mpv_string(slot.mpv, "audio-device");
+    let aid = mpv_string(slot.mpv, "aid");
+    let mute = slot
+        .mpv
+        .get_property::<bool>("mute")
+        .unwrap_or(slot.sent_mute.unwrap_or(true));
+    let volume = slot
+        .mpv
+        .get_property::<f64>("volume")
+        .unwrap_or(slot.sent_volume.unwrap_or(0.0));
+    tracing::info!(
+        slot = index,
+        context,
+        allowed,
+        gate_muted = muted,
+        current_ao = %current_ao,
+        audio_device = %audio_device,
+        aid = %aid,
+        mute,
+        volume = format_args!("{volume:.1}"),
+        "slot audio state"
+    );
 }
 
 /// `loops` counts total plays (`0` = forever); `plays_done` counts the plays
