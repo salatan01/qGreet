@@ -33,6 +33,7 @@ Every row of the failure matrix in `docs/ARCHITECTURE.md` section 8 is covered b
 | 17 | `maxLifetimeSec` elapsed | supervisor sends quit and exits 0 | `qgreetd::state::max_lifetime_quits_cleanly_and_writes_pending` |
 | 18 | no input device (no pointer/keyboard/touch) for 5 s | renderer exits 0 (fail open) | `tests/failure-matrix.sh` (real sway with `WLR_LIBINPUT_NO_DEVICES=1`: exit 0); `qgreet_render::wl::tests::a_capability_counts_only_when_its_handler_exists`, `fail_open_exits_are_clean_and_only_unsupportable_ones_skip_retry` (NoInput -> clean) |
 | 19 | exclusive keyboard grab not honoured | cannot be detected; M7 hardware test | `[U]` `docs/VERIFY-ON-HARDWARE.md` (overlay keyboard grab; escape is Ctrl+Alt+F2) |
+| 20 | compositor has no output when the greeter starts, or brings one up late | renderer defers EGL/mpv until an output exists (GPU, not llvmpipe), draws nothing before the initial configure, and exits fast on a dead connection; supervisor holds `READY=1` up to a bounded cap (25 s) then fails open | `tests/late-output.sh` (`just late-output-check`, real sway: zero outputs, add one late, and add/remove/add); `qgreetd::state::ready_waits_for_the_cap_when_the_renderer_reports_no_outputs`; `qgreet_render::wl::tests::a_pane_never_draws_before_its_initial_configure`; `tests/failure-matrix.sh` (protocol error -> exit 70 in ~1 s, no spin); `[U]` reboot check below |
 
 ## Zero resident memory after unlock
 
@@ -75,6 +76,39 @@ Named conditions and their defined lesser behaviour:
   prevents restart, and the desktop remains reachable. Evidence: matrix row 4.
 - **No video directory (missing, empty, or every file bad)**: gradient + card, still
   unlockable; the directory is re-scanned when it appears. Evidence: matrix row 7.
+
+## M7 - no output at boot / late output (row 20)
+
+At a real boot niri starts before its output is up: in the owner's journal niri came up at
+t=23.9 s but the first `wl_output` arrived at t=32.1 s. That window exposed three defects,
+all fixed:
+
+1. **EGL settled on llvmpipe.** The renderer created its EGL display immediately
+   (t=24.2 s), before niri advertised an output or a usable DRM render node, so Mesa
+   logged `failed to get driver name for fd -1` / `egl: failed to create dri2 screen` and
+   chose llvmpipe even though the machine has a GPU. The choice is sticky for the life of
+   the `wl_display` (`eglGetPlatformDisplay` returns the same display; `glutin` does not
+   expose `eglTerminate`), so EGL, mpv and the poster are now created lazily, on the first
+   tick the compositor has an output (`State::init_gl`). The log line
+   `EGL created after the compositor had an output outputs=N renderer=...` names the
+   renderer and why it was created then.
+2. **A hot-plugged pane drew before its initial configure.** `add_pane` marked a pane
+   ready to draw before the compositor's first `configure`, which a compositor answers with
+   a `zwlr_layer_surface_v1` protocol error. A pane now carries a `configured` flag (false
+   in `add_pane`, set by the layer-shell/xdg configure handlers) and `pane_may_draw` gates
+   every draw on it.
+3. **A protocol error spun forever.** `calloop-wayland-source` 0.4.1 swallows the protocol
+   error the wayland backend stores, so `event_loop.dispatch` kept returning `Ok`. The loop
+   now polls `Connection::protocol_error()` after every dispatch and exits with the crash
+   code (70) within one tick (16 ms), so the supervisor restarts the renderer instead of the
+   greeter burning a core (`1.1 G` peak, `~100 %` CPU over the 24 s the unit lived).
+
+The supervisor side: while the renderer's `hello` reports no outputs, the 5 s READY
+fallback is raised to a bounded cap (25 s, `QGREET_READY_NO_OUTPUTS_SEC`); `READY=1` is
+still sent at the first frame, and the unit's `TimeoutStartSec` is 40 s
+(`nix/module.nix`). Evidence: `tests/late-output.sh` (real sway, zero outputs then a late
+add, plus an add/remove/add variant), the protocol-error row in `tests/failure-matrix.sh`,
+and the numbers in `docs/PERF.md` (M7).
 
 ## Scripted manual checks (`[U]`)
 

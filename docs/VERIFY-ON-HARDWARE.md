@@ -1141,6 +1141,44 @@ for i in 1 2 3; do pkill -SEGV -f qgreet-render; sleep 0.3; done
 Also confirm the volume path on this boot: with `"volume": 20` and `"audio": true`, the
 first frame of audio plays at `Volume: 0.20` (see M6 §4 for the exact sink/stream commands).
 
+### Step 4 — confirm the late-output boot race is gone
+
+At the previous boot niri had no output for ~8 s (niri at t=23.9 s, first `wl_output` at
+t=32.1 s), the renderer created its EGL display before that (settling on llvmpipe), and a
+pane hot-plugged when the output finally arrived was drawn before its initial configure,
+which the compositor answered with a `zwlr_layer_surface_v1` protocol error the renderer then
+spun on (35 588 `Protocol error` lines; the unit showed a `1.1 G` peak and `~100 %` CPU).
+All three are fixed and the fix is proven in the rig (`just late-output-check`,
+`just failure-matrix`); this step confirms it on a real boot. After the reboot from Step 3:
+
+```
+journalctl --user -b -u qgreet -o short-monotonic | grep -E \
+  'EGL created after the compositor had an output|OpenGL context|advertises no outputs|Protocol error|no first frame|READY' 
+```
+
+Expect, in time order:
+
+- `advertises no outputs yet; waiting for one` (the renderer is idle while niri brings up the
+  panel), and **no** EGL/OpenGL line before the first output;
+- then `EGL created after the compositor had an output outputs=N renderer=Mesa Intel(R) ...`
+  (the GPU, not `llvmpipe`), i.e. the EGL line's timestamp is **after** the output appears;
+- **no** `Protocol error` lines at all;
+- the unit reaches `READY=1` at the first frame (a `Started qgreet.service` / `READY=1` line
+  near the first-frame log), not the old 5 s fallback.
+
+Then the cost of the whole boot (systemd's own accounting; `Consumed` is printed to the
+unit's journal when it stops, i.e. at unlock):
+
+```
+systemctl --user show qgreet -p MemoryPeak -p MemoryCurrent -p CPUUsageNSec -p MainPID
+journalctl --user -b -u qgreet -o short-monotonic | grep -E 'Consumed .* CPU'
+```
+
+Record the `MemoryPeak` (bytes) and the `Consumed` line. On the fixed path the pre-output
+window costs ~0 CPU and a flat ~60 MB, and once the output exists the GPU is used, so the
+peak should be a few hundred MB at most (the dev rig measures ~225 MB with 1080p video on the
+Intel GPU) — not the previous ~1.1 G. Paste both lines back.
+
 ### What replaces a NixOS VM test
 
 A headless NixOS test VM cannot run this boot: niri needs a DRM device and the test VM has
@@ -1174,6 +1212,11 @@ top to bottom; each section has the exact copy-pasteable commands.
 - [ ] M7 §Step 3 **Full tty1 autologin boot** — greeter first, black first frame, unlock
       exits 0 with no restart, crash recovery, three fast crashes land on the desktop, volume
       20 % at the first audio frame.
+- [ ] M7 §Step 4 **Late-output boot race gone** — `journalctl --user -b -u qgreet -o
+      short-monotonic` shows `EGL created after the compositor had an output` (GPU, not
+      llvmpipe) after the output appears, no `Protocol error`, `READY=1` at the first frame;
+      paste `systemctl --user show qgreet -p MemoryPeak -p CPUUsageNSec` and the `Consumed`
+      journal line.
 
 - [ ] M6 §1 **Hardware startup trace** — three runs, each reporting `first_frame_ms`
       (target <= 150) and `first_video_ms` (target <= 300) with the shared `t_ms` of every

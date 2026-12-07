@@ -419,6 +419,7 @@ If a target is missed, the milestone is not done: record the measurement in `doc
 | `maxLifetimeSec` elapsed (if set) | the supervisor sends `quit` and exits 0 |
 | no input device (no pointer, keyboard or touch capability on any seat) for 5 s | renderer exits 0 (cannot be unlocked, so fail open) |
 | exclusive keyboard grab not honoured by the compositor | cannot be detected; the M7 hardware test covers it, escape is Ctrl+Alt+F2 |
+| compositor has no output when the greeter starts (boot race) | EGL/mpv are created only once an output exists (so the GPU, not llvmpipe, is chosen); the supervisor holds `READY=1` up to a bounded cap while the renderer reports no outputs, then fails open; a pane hot-plugged later is never drawn before its initial configure |
 
 ## 9. Testing strategy
 

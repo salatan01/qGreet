@@ -436,3 +436,38 @@ baseline took the *minimum* over minute 1, when the renderer still shows 39
 threads while mpv's pools spawn, against the steady 45. The midpoint is 45 and
 the end is 45, so the real delta is 0; the soaking test now takes the peak in
 the midpoint window.
+
+## M7 - boot with a late output (CPU, RSS)
+
+The owner's boot exposed the boot race (niri at t=23.9 s, first `wl_output` at t=32.1 s).
+The old build created EGL at t=24.2 s (before the output, so it chose llvmpipe), drew a
+hot-plugged pane before its initial configure (a layer-surface protocol error), and spun on
+the dead connection. `systemctl --user status` reported `Consumed 24.131s CPU over 24.494s
+wall`, `1.1G` memory peak for the unit. After the fix (defer EGL/mpv until an output, draw
+nothing before the initial configure, exit fast on a protocol error, bounded READY) the same
+window is measured in the rig.
+
+Method: headless sway with `WLR_HEADLESS_OUTPUTS=0`, a 1920x1080 output created at +6 s,
+release build, supervisor + renderer, `QGREET_DRY_VOLUME=1`, layer-shell, 3 s fixtures,
+`playback: 1`. `/proc/<pid>/stat` (utime+stime, 100 Hz) and `VmRSS`/`VmHWM` are sampled once
+a second; `nproc` = 12. "Cores" is ticks/s ÷ 100.
+
+| phase | renderer CPU | renderer RSS | note |
+|---|---|---|---|
+| pre-output (0 to +6 s) | ~0 (1 tick in 6 s) | flat 60 MB | EGL and mpv not created yet; the process is idle |
+| output at +6 s, gradient, llvmpipe | ~8.4 cores sustained | flat 238 MB | llvmpipe rasterising 1080p every frame |
+| output at +6 s, video, llvmpipe | ~10-11 cores | +~28 MB/s, **4.9 GB at 170 s** | mpv software frames outrun the software rasteriser; not bounded |
+| output at +6 s, video, Intel ADL GT2 | ~0.43 core | flat **~261 MB** | EGL created at the same instant, picks the GPU |
+
+The 1.1 G peak and ~100 % CPU were the software path: llvmpipe buffers plus mpv software
+frames for the video, and the single-threaded dead-connection spin, all enabled because EGL
+had been created before the GPU existed. With EGL deferred, a machine that has a GPU creates
+it only once the output is up and picks that GPU (`EGL created after the compositor had an
+output outputs=1 renderer=Mesa Intel(R) Graphics (ADL GT2)`), so the greeter measures
+~260 MB / ~0.43 core with 1080p video and never enters the llvmpipe footprint.
+
+The llvmpipe video row is a property of the software rasteriser (mpv produces decoded frames
+faster than llvmpipe composites them), not of the boot path, and is recorded as a finding
+(`docs/DECISIONS.md`, 2026-12-07). It is not reachable on the owner's GPU boot; the
+`[U]` check in `docs/VERIFY-ON-HARDWARE.md` §M7 Step 4 records the real `MemoryPeak` and
+`Consumed` line.
