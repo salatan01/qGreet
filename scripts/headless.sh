@@ -7,6 +7,8 @@
 #   scripts/headless.sh --size 1920x1080 --scale 1.25 -- <cmd...>  # fractional output scale
 #   scripts/headless.sh --compositor weston -- wayland-info
 #   scripts/headless.sh --gpu -- <cmd...>          # real GPU, not llvmpipe
+#   scripts/headless.sh --outputs 0 --late-output 6 -- <cmd...>   # boot race: output appears late
+#   scripts/headless.sh --outputs 0 --late-output 6 --late-churn -- <cmd...>
 #
 # Default compositor: sway (headless backend). It is the only one in the devShell that
 # implements zwlr_layer_shell_v1 *and* exposes a wl_seat, so it carries the layer-shell
@@ -26,6 +28,8 @@ size="1280x720"
 scale=""
 gpu=0
 kill_after=""
+late_output=""
+late_churn=0
 
 usage() {
   sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
@@ -41,6 +45,8 @@ while [ $# -gt 0 ]; do
     --scale) scale="$2"; shift 2 ;;
     --gpu) gpu=1; shift 1 ;;
     --kill-after) kill_after="$2"; shift 2 ;;   # tests: make the compositor die under the command
+    --late-output) late_output="$2"; shift 2 ;;  # tests: create an output N seconds in (sway)
+    --late-churn) late_churn=1; shift 1 ;;       # tests: then add a 2nd output and unplug the first
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
     *) break ;;
@@ -157,6 +163,24 @@ if [ -n "$kill_after" ]; then
   # the command observes a dead connection. The subshell only signals; cleanup
   # still owns the wait.
   ( sleep "$kill_after"; kill "$cpid" 2>/dev/null || true ) &
+fi
+
+if [ -n "$late_output" ] && [ "$compositor" = sway ]; then
+  # The boot race (docs/FAILURES.md): the compositor has no output when the
+  # greeter starts, then brings one up late. `--late-churn` also adds a second
+  # output and unplugs the first, exercising the hotplug remove path without
+  # dropping to zero outputs (which is a clean exit, not a hotplug test).
+  (
+    sleep "$late_output"
+    swaymsg create_output >/dev/null 2>&1 || true
+    if [ "$late_churn" -eq 1 ]; then
+      sleep 4
+      swaymsg create_output >/dev/null 2>&1 || true
+      sleep 2
+      first="$(swaymsg -t get_outputs -r 2>/dev/null | grep '"name"' | head -1 | sed 's/.*: "//;s/".*//')"
+      [ -n "$first" ] && swaymsg output "$first" unplug >/dev/null 2>&1 || true
+    fi
+  ) &
 fi
 
 if [ -n "$shot" ]; then

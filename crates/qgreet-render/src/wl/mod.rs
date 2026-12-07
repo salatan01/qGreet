@@ -370,6 +370,22 @@ impl Dispatch2<WpFractionalScaleV1, State> for FractionalScaleData {
     }
 }
 
+/// Everything `init_gl` needs to bring EGL, mpv and the poster up, stashed by
+/// `connect` and consumed once, when the compositor first has an output
+/// (item 3). Deferring EGL until then is what keeps a boot-time greeter off
+/// llvmpipe: niri advertises no output (and no usable render device) for the
+/// first seconds, and creating EGL before that settles on the software driver.
+struct Bootstrap {
+    display_ptr: *mut c_void,
+    cache_dir: Option<PathBuf>,
+    prewarm: Option<video::MpvPrewarm>,
+    first_video: Option<(String, u32)>,
+    poster_path: Option<PathBuf>,
+    /// Standalone dev path: mpv's dither is disabled for deterministic frames,
+    /// but only once the handle exists (which may be after `connect`).
+    disable_dither: bool,
+}
+
 pub(crate) struct State {
     registry: RegistryState,
     /// A clone of the live connection, kept only so the loop can ask it for a
@@ -385,6 +401,11 @@ pub(crate) struct State {
     layer_shell: Option<LayerShell>,
     xdg_shell: Option<XdgShell>,
     gl: Option<Gl>,
+    /// What EGL and mpv need, stashed until the compositor has an output to draw
+    /// on (item 3). `connect` fills it; the first tick that sees an output
+    /// consumes it in `init_gl`, so EGL never settles on llvmpipe before the
+    /// compositor (and its GPU) is up.
+    bootstrap: Option<Bootstrap>,
     ipc: Option<Ipc>,
     panes: Vec<Pane>,
     keyboards: Vec<wl_keyboard::WlKeyboard>,
@@ -493,6 +514,9 @@ pub(crate) struct State {
     clock_base_elapsed: f64,
     /// Standalone `--video` playlist (no `--ipc-fd`).
     standalone: Option<Standalone>,
+    /// The standalone playlist has started; set once so the deferred GL path
+    /// (item 3) starts it exactly once when the video handle appears.
+    standalone_played: bool,
 }
 
 /// `--video PATH... --loops N` playback without a supervisor.
@@ -640,45 +664,23 @@ impl Client {
             tracing::warn!(%error, "could not flush the Wayland connection before EGL init");
         }
         startup::mark("globals bound");
-        let mut gl = match Gl::new(display_ptr) {
-            Ok(gl) => gl,
-            Err(error) => {
-                tracing::error!(%error, "EGL/GL is unavailable; this host cannot run the greeter");
-                return Err(Setup::Exit(Exit::NoEgl));
-            }
-        };
-        startup::mark("egl ready");
 
-        // mpv is optional: without it the greeter still draws the gradient and
-        // can be unlocked. The supervisor is told once (`failed` serial 0).
-        // The supervisor tells us the first video before it is ready to send
-        // `play`; start mpv on it now, in parallel with Wayland setup.
-        let first_video = args
-            .first_video
-            .as_ref()
-            .map(|path| (path.to_string_lossy().into_owned(), args.loops));
-        let (video, video_init_error) = match Video::new(
-            &mut gl,
+        // Item 3: EGL, mpv and the poster are NOT created here. At boot niri
+        // advertises no output (and no usable render device) for the first
+        // seconds, and an EGL display created then settles on llvmpipe on a
+        // machine that does have a GPU. Stash everything and create them in
+        // `init_gl`, once the compositor has an output to draw on.
+        let bootstrap = Bootstrap {
             display_ptr,
-            args.cache_dir.clone(),
-            first_video,
+            cache_dir: args.cache_dir.clone(),
             prewarm,
-        ) {
-            Ok(video) => (Some(video), None),
-            Err(error) => {
-                tracing::error!(%error, "mpv is unavailable; keeping the gradient");
-                (None, Some(error.to_string()))
-            }
+            first_video: args
+                .first_video
+                .as_ref()
+                .map(|path| (path.to_string_lossy().into_owned(), args.loops)),
+            poster_path: args.poster.clone(),
+            disable_dither: false,
         };
-        startup::mark("video handle ready");
-
-        // The poster is loaded before the first frame so the video looks
-        // instant (5b). A missing or corrupt file just means the gradient.
-        let poster = args
-            .poster
-            .as_deref()
-            .and_then(|path| load_poster(&mut gl, path));
-        startup::mark("poster ready");
 
         let ipc = match args.ipc_fd {
             Some(fd) => match Ipc::from_fd(fd) {
@@ -710,7 +712,8 @@ impl Client {
             fractional_scale,
             layer_shell,
             xdg_shell,
-            gl: Some(gl),
+            gl: None,
+            bootstrap: Some(bootstrap),
             ipc,
             panes: Vec::new(),
             keyboards: Vec::new(),
@@ -731,9 +734,9 @@ impl Client {
             next_heartbeat: start + HEARTBEAT,
             hotplug: false,
             exit: None,
-            video,
-            video_init_error,
-            poster,
+            video: None,
+            video_init_error: None,
+            poster: None,
             poster_started: None,
             dip: None,
             title_dip: None,
@@ -759,6 +762,7 @@ impl Client {
             clock_base_ms: None,
             clock_base_elapsed: 0.0,
             standalone: None,
+            standalone_played: false,
         };
 
         // The alpha check runs in both modes: `qgreetd` inherits the environment,
@@ -778,9 +782,11 @@ impl Client {
             state.card.set_show_title(!args.no_title);
             // Standalone is the dev/test path: deterministic frames are worth
             // more there than mpv's dither, which the tests would measure as
-            // noise. The supervisor-driven greeter keeps the default.
-            if let Some(video) = state.video.as_ref() {
-                video.disable_dither();
+            // noise. The supervisor-driven greeter keeps the default. The video
+            // handle may not exist yet (deferred GL), so record it on the
+            // bootstrap and let `init_gl` apply it once mpv is up.
+            if let Some(bootstrap) = state.bootstrap.as_mut() {
+                bootstrap.disable_dither = true;
             }
             if args.no_ui || args.no_blur || args.no_title {
                 tracing::info!(
@@ -815,22 +821,22 @@ impl Client {
         self.state.send_hello();
         startup::mark("hello sent");
         self.state.note_existing_capabilities();
-        if let Some(error) = self.state.video_init_error.clone()
-            && let Some(ipc) = self.state.ipc.as_mut()
-        {
-            // serial 0: "mpv itself failed to init", not tied to a video
-            // (`docs/PROTOCOL.md`); the supervisor keeps the gradient.
-            ipc.send(&RendererMsg::Failed {
-                serial: 0,
-                reason: error,
-            });
-        }
 
         let qh = self.event_queue.handle();
-        if args.windowed {
-            self.state.create_window(&qh);
-        } else {
-            self.state.apply_monitors();
+        // Item 3: only create EGL once the compositor has an output. At boot
+        // there is none for a few seconds; creating EGL before that picks
+        // llvmpipe even on a machine with a GPU. `tick` retries this as soon as
+        // an output appears.
+        self.state.start_standalone(args);
+        if self.state.gl_ready_to_init() {
+            self.state.init_gl();
+        }
+        if self.state.gl.is_some() {
+            if args.windowed {
+                self.state.create_window(&qh);
+            } else {
+                self.state.apply_monitors();
+            }
         }
         startup::mark("surfaces created");
         // The pane now exists and holds the output's integer scale and size.
@@ -844,7 +850,6 @@ impl Client {
         }
         startup::mark("mapped");
         self.state.hotplug = true;
-        self.state.start_standalone(args);
 
         if let Some(exit) = self.state.exit {
             return Err(Setup::Exit(exit));
@@ -1080,6 +1085,88 @@ impl State {
                 outputs,
             });
         }
+    }
+
+    /// Whether the compositor has an output to draw on, so EGL may be created.
+    /// The dev window needs no output (it sizes from one when present).
+    fn gl_ready_to_init(&self) -> bool {
+        self.windowed || self.outputs.outputs().next().is_some()
+    }
+
+    /// Create EGL, mpv and the poster the first time the compositor has an
+    /// output (item 3). Before that, EGL on a booting compositor settles on
+    /// llvmpipe; here it is created once the GPU/output exists, so the hardware
+    /// driver is chosen. Logs which renderer was chosen and why. Returns true
+    /// only when this call created the GL state.
+    fn init_gl(&mut self) -> bool {
+        if self.gl.is_some() {
+            return false;
+        }
+        let Some(bootstrap) = self.bootstrap.take() else {
+            return false;
+        };
+        let outputs = self.outputs.outputs().count();
+        let mut gl = match Gl::new(bootstrap.display_ptr) {
+            Ok(gl) => gl,
+            Err(error) => {
+                tracing::error!(%error, "EGL/GL is unavailable; this host cannot run the greeter");
+                self.finish(Exit::NoEgl);
+                return false;
+            }
+        };
+        tracing::info!(
+            outputs,
+            renderer = %gl.renderer(),
+            "EGL created after the compositor had an output"
+        );
+        startup::mark("egl ready");
+
+        // mpv is optional: without it the greeter still draws the gradient and
+        // can be unlocked. The supervisor is told once (`failed` serial 0).
+        let (video, video_init_error) = match Video::new(
+            &mut gl,
+            bootstrap.display_ptr,
+            bootstrap.cache_dir,
+            bootstrap.first_video,
+            bootstrap.prewarm,
+        ) {
+            Ok(video) => (Some(video), None),
+            Err(error) => {
+                tracing::error!(%error, "mpv is unavailable; keeping the gradient");
+                (None, Some(error.to_string()))
+            }
+        };
+        startup::mark("video handle ready");
+        if bootstrap.disable_dither
+            && let Some(video) = video.as_ref()
+        {
+            video.disable_dither();
+        }
+
+        // The poster is loaded before the first frame so the video looks
+        // instant (5b). A missing or corrupt file just means the gradient.
+        let poster = bootstrap
+            .poster_path
+            .as_deref()
+            .and_then(|path| load_poster(&mut gl, path));
+        startup::mark("poster ready");
+
+        self.gl = Some(gl);
+        self.video = video;
+        self.poster = poster;
+        self.video_init_error = video_init_error.clone();
+        if let Some(error) = video_init_error
+            && let Some(ipc) = self.ipc.as_mut()
+        {
+            // serial 0: "mpv itself failed to init", not tied to a video
+            // (`docs/PROTOCOL.md`); the supervisor keeps the gradient.
+            ipc.send(&RendererMsg::Failed {
+                serial: 0,
+                reason: error,
+            });
+        }
+        self.maybe_play_standalone();
+        true
     }
 
     fn note_existing_capabilities(&mut self) {
@@ -1451,6 +1538,17 @@ impl State {
     fn tick(&mut self) {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.start).as_secs_f64();
+        // Item 3: EGL is created lazily, the first tick the compositor has an
+        // output. `start` does this too when an output already exists; here it
+        // covers the boot race (no output yet) without blocking the heartbeat.
+        if self.gl.is_none() && self.gl_ready_to_init() && self.init_gl() {
+            let qh = self.qh.clone();
+            if self.windowed {
+                self.create_window(&qh);
+            } else {
+                self.apply_monitors();
+            }
+        }
         if self.reconcile {
             self.reconcile = false;
             self.apply_monitors();
@@ -1721,6 +1819,17 @@ impl State {
             loops: args.loops,
             serial: 0,
         });
+        self.maybe_play_standalone();
+    }
+
+    /// Start the standalone playlist once, when the video handle exists. With
+    /// deferred GL (item 3) `start_standalone` runs before EGL is up, so the
+    /// first play waits until `init_gl` calls this.
+    fn maybe_play_standalone(&mut self) {
+        if self.standalone_played || self.standalone.is_none() || self.video.is_none() {
+            return;
+        }
+        self.standalone_played = true;
         self.play_standalone(Instant::now());
     }
 
@@ -1880,7 +1989,9 @@ impl State {
     /// none for the outputs the config leaves out. New outputs are picked up by
     /// `new_output`; a disappearing primary sets `reconcile` for the next tick.
     fn apply_monitors(&mut self) {
-        if self.windowed {
+        // Pane creation needs EGL (item 3): the deferred init builds the
+        // surfaces itself once an output exists.
+        if self.windowed || self.gl.is_none() {
             return;
         }
         let outputs: Vec<_> = self.outputs.outputs().collect();
@@ -1916,6 +2027,9 @@ impl State {
     }
 
     fn create_window(&mut self, qh: &QueueHandle<Self>) {
+        if self.gl.is_none() {
+            return;
+        }
         let output = self.outputs.outputs().next();
         self.add_pane(qh, output);
     }

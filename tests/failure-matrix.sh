@@ -8,6 +8,8 @@
 #   * no layer-shell  -> the renderer exits 10, and the supervisor exits 0
 #   * the compositor goes away -> the renderer exits 0
 #   * no input device for 5 s  -> the renderer exits 0 (fail open)
+#   * a protocol error on a live surface -> the renderer exits 70 quickly,
+#     without spinning on the dead connection (needs --features fault-injection)
 #
 # Every other row is covered by `cargo nextest`; see docs/FAILURES.md. Run via
 # `just failure-matrix`. No GPU is required (llvmpipe is enough).
@@ -76,6 +78,29 @@ if [ "$code" -eq 0 ] && grep -q "no keyboard, pointer or touch capability" "$wor
   ok "no input device: renderer exits 0 (fail open)"
 else
   bad "no input device: renderer exited $code (want 0 with the no-input warning)"; tail -8 "$work/no-input.log" >&2
+fi
+
+# --- a protocol error on a live surface: exit fast, no spin (item 4) --------
+# `wl_surface.set_buffer_scale(0)` is a real server-side protocol error. The
+# renderer must notice the dead connection and exit with the crash code (70)
+# within ~1 s so the supervisor restarts it, never loop on the dead connection
+# (the shipped bug wrote thousands of "Protocol error" lines and spun).
+start=$(date +%s.%N)
+code=0
+timeout 20 scripts/headless.sh -- env QGREET_FAULT=protocol-error "$renderer" \
+  > "$work/protocol-error.log" 2>&1 || code=$?
+end=$(date +%s.%N)
+el=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.2f", b-a}')
+if [ "$code" -eq 70 ] && awk -v e="$el" 'BEGIN{exit !(e<5)}'; then
+  ok "protocol error: exit 70 in ${el}s (fast, no spin)"
+else
+  bad "protocol error: exit $code in ${el}s (want 70 in <5 s)"; tail -8 "$work/protocol-error.log" >&2
+fi
+lines=$(grep -c "Protocol error" "$work/protocol-error.log" || true)
+if [ "$lines" -le 5 ]; then
+  ok "protocol error: ${lines} protocol-error line(s) (no spin)"
+else
+  bad "protocol error: ${lines} protocol-error lines (looks like a spin)"
 fi
 
 if [ "$fails" -ne 0 ]; then

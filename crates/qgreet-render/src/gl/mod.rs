@@ -65,6 +65,9 @@ pub(crate) struct Gl {
     share_gl: glow::Context,
     /// Countdown to the next `glGetError` drain on the share context.
     share_error_countdown: u32,
+    /// The `GL_RENDERER` string, kept so callers can log/report which renderer
+    /// was chosen (hardware vs llvmpipe) without re-querying GL.
+    renderer: String,
 }
 
 /// Check `glGetError` every this many frames and share-context calls. Doing it
@@ -197,12 +200,19 @@ impl Gl {
             share: Some(glutin::context::NotCurrentContext::Egl(share)),
             share_gl,
             share_error_countdown: 0,
+            renderer,
         })
     }
 
     /// The leaked EGL display, for mpv's `get_proc_address` callback.
     pub(crate) fn display(&self) -> &'static Display {
         self.display
+    }
+
+    /// The `GL_RENDERER` string chosen at creation (e.g. an Intel/AMD driver or
+    /// `llvmpipe`). Used to log which renderer the greeter settled on.
+    pub(crate) fn renderer(&self) -> &str {
+        &self.renderer
     }
 
     /// Run `f` with the surfaceless share context current. All mpv render calls

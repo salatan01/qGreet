@@ -88,11 +88,19 @@ audio-check: fixtures
     cargo build -q -p qgreetd -p qgreet-render
     tests/audio-check.sh
 # failure matrix rows that need a real compositor: no layer-shell -> exit 10 and
-# supervisor exit 0, compositor goes away -> exit 0, no input device -> exit 0
-# (headless compositors, software GL)
+# supervisor exit 0, compositor goes away -> exit 0, no input device -> exit 0,
+# a protocol error -> exit 70 fast without spinning (headless compositors,
+# software GL). The renderer is built with fault-injection for the last row.
 failure-matrix:
-    cargo build -q -p qgreetd -p qgreet-render
+    cargo build -q -p qgreetd
+    cargo build -q -p qgreet-render --features fault-injection
     tests/failure-matrix.sh
+# boot race: the compositor has no output for a few seconds (docs/FAILURES.md).
+# EGL must wait for an output (no llvmpipe pick), and a pane hot-plugged after
+# startup must never draw before its initial configure (no protocol error/spin).
+late-output-check:
+    cargo build -q -p qgreet-render
+    tests/late-output.sh target/debug/qgreet-render
 # 60-minute soak: windowed headless run with 3 s clips, playback 1; RSS growth
 # < 5 %, no fd/thread growth and no WARN/ERROR after the first minute.
 # `just soak 5` runs a 5-minute smoke.
