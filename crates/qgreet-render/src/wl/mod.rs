@@ -440,6 +440,13 @@ pub(crate) struct State {
     exit: Option<Exit>,
     /// The one mpv handle; `None` when mpv/EGL init failed (gradient stays).
     video: Option<Video>,
+    /// The audio gate as last seen from the supervisor, retained across the
+    /// deferred `Video` creation (`docs/FAILURES.md`: with a late output the
+    /// `Config` and `Audio` messages arrive before mpv exists). `audio_allowed`
+    /// mirrors the config's `audio` flag; `audio_gate` is the last
+    /// `SupervisorMsg::Audio`.
+    audio_allowed: bool,
+    audio_gate: Option<bool>,
     /// The poster that belongs to the pre-picked first video, uploaded before
     /// the first frame (`docs/ARCHITECTURE.md` 5b).
     poster: Option<TextureRef>,
@@ -734,6 +741,8 @@ impl Client {
             hotplug: false,
             exit: None,
             video: None,
+            audio_allowed: false,
+            audio_gate: None,
             poster: None,
             poster_started: None,
             dip: None,
@@ -1152,6 +1161,19 @@ impl State {
         self.gl = Some(gl);
         self.video = video;
         self.poster = poster;
+        // The supervisor sends `Config` and the audio gate as soon as it can,
+        // which at a real boot is before the compositor advertises an output and
+        // therefore before this deferred `Video` exists. Apply the audio state
+        // that arrived in the meantime: otherwise mpv is born with `ao=null` and
+        // the greeter plays its video silently (`docs/FAILURES.md`).
+        if (self.audio_allowed || self.audio_gate.is_some())
+            && let Some(video) = self.video.as_ref()
+        {
+            video.set_audio_allowed(self.audio_allowed);
+            if let Some(enabled) = self.audio_gate {
+                video.set_audio_enabled(enabled, Instant::now());
+            }
+        }
         if let Some(error) = video_init_error
             && let Some(ipc) = self.ipc.as_mut()
         {
@@ -1279,6 +1301,10 @@ impl State {
                     } else if !ui.show_title {
                         self.title_swap = None;
                     }
+                    // The deferred `Video` may not exist yet (late output), so
+                    // retain the audio flag: `init_gl` applies it when mpv is
+                    // created (`docs/FAILURES.md`).
+                    self.audio_allowed = ui.audio;
                     self.prewarm_card();
                     self.apply_monitors();
                     if let Some(video) = self.video.as_mut() {
@@ -1306,6 +1332,9 @@ impl State {
                 }
                 SupervisorMsg::Audio { enabled } => {
                     tracing::debug!(enabled, "audio gate received");
+                    // Retain the gate even when the deferred `Video` does not
+                    // exist yet (late output); `init_gl` applies it.
+                    self.audio_gate = Some(enabled);
                     if let Some(video) = self.video.as_mut() {
                         video.set_audio_enabled(enabled, Instant::now());
                     }
