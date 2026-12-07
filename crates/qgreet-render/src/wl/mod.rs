@@ -440,7 +440,6 @@ pub(crate) struct State {
     exit: Option<Exit>,
     /// The one mpv handle; `None` when mpv/EGL init failed (gradient stays).
     video: Option<Video>,
-    video_init_error: Option<String>,
     /// The poster that belongs to the pre-picked first video, uploaded before
     /// the first frame (`docs/ARCHITECTURE.md` 5b).
     poster: Option<TextureRef>,
@@ -735,7 +734,6 @@ impl Client {
             hotplug: false,
             exit: None,
             video: None,
-            video_init_error: None,
             poster: None,
             poster_started: None,
             dip: None,
@@ -1154,7 +1152,6 @@ impl State {
         self.gl = Some(gl);
         self.video = video;
         self.poster = poster;
-        self.video_init_error = video_init_error.clone();
         if let Some(error) = video_init_error
             && let Some(ipc) = self.ipc.as_mut()
         {
